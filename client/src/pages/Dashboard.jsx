@@ -1,4 +1,5 @@
 import { useNavigate } from 'react-router-dom';
+import BlockchainRegistry from '../components/BlockchainRegistry.jsx';
 import Button from '../components/Button.jsx';
 import CopyButton from '../components/CopyButton.jsx';
 import { CheckIcon } from '../components/Icons.jsx';
@@ -73,6 +74,8 @@ export default function Dashboard() {
         <p className="muted dash__note">
           Logging out clears the token on this device. The server does not revoke already-issued tokens yet, so a copied token stays valid until it expires.
         </p>
+
+        <BlockchainRegistry userIdentityId={user.identityId} />
       </main>
     </div>
   );

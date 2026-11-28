@@ -1,0 +1,221 @@
+import { ethers } from 'ethers';
+import IDENTITY_REGISTRY_ABI from '../contracts/IdentityRegistry.abi.json';
+
+export const IDENTITY_REGISTRY_ADDRESS = '0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68';
+export const SEPOLIA_CHAIN_ID = 11155111;
+export const SEPOLIA_CHAIN_ID_HEX = '0xaa36a7';
+
+const CONTRACT_ERROR_MESSAGES = {
+  AlreadyRegistered: 'This wallet address has already registered an on-chain identity commitment.',
+  EmptyCommitment: 'Commitment cannot be zero (0x000...000). Provide a valid non-zero bytes32 hash.',
+  IdentityRevoked: 'This identity has already been permanently revoked.',
+  NotOwner: 'Only the IdentityRegistry contract owner can perform this action.',
+  NotRegistered: 'No on-chain identity is registered for this address.',
+  ZeroAddress: 'The target Ethereum address cannot be the zero address.',
+};
+
+const registryInterface = new ethers.Interface(IDENTITY_REGISTRY_ABI);
+
+export function isMetaMaskAvailable() {
+  return typeof window !== 'undefined' && typeof window.ethereum !== 'undefined';
+}
+
+export function getBrowserProvider() {
+  if (!isMetaMaskAvailable()) {
+    throw new Error('MetaMask (or an EIP-1193 browser wallet) was not detected.');
+  }
+  return new ethers.BrowserProvider(window.ethereum);
+}
+
+export function formatNetworkName(chainId, rawName) {
+  if (Number(chainId) === SEPOLIA_CHAIN_ID) return 'Ethereum Sepolia';
+  if (!rawName || rawName === 'unknown') return `Chain ID ${chainId}`;
+  return `${rawName} (Chain ID ${chainId})`;
+}
+
+/**
+ * Decodes MetaMask, ethers.js, and IdentityRegistry custom errors into clear user-facing messages.
+ */
+export function parseBlockchainError(err) {
+  if (!err) return 'An unknown blockchain error occurred.';
+
+  if (err.code === 'ACTION_REJECTED' || err.code === 4001) {
+    return 'Wallet confirmation was rejected. No transaction was sent.';
+  }
+  if (err.code === 'INSUFFICIENT_FUNDS') {
+    return 'Insufficient SepoliaETH to pay for gas fees. Get test ETH from a Sepolia faucet and try again.';
+  }
+
+  const revertData = err?.data || err?.info?.error?.data;
+  if (revertData && typeof revertData === 'string' && revertData.startsWith('0x')) {
+    try {
+      const decoded = registryInterface.parseError(revertData);
+      if (decoded && CONTRACT_ERROR_MESSAGES[decoded.name]) {
+        return CONTRACT_ERROR_MESSAGES[decoded.name];
+      }
+    } catch {
+      // Fall through to generic parsing if error data doesn't match ABI
+    }
+  }
+
+  for (const [key, message] of Object.entries(CONTRACT_ERROR_MESSAGES)) {
+    if (err.message?.includes(key)) return message;
+  }
+
+  return err.shortMessage || err.reason || err.message || 'Blockchain request failed.';
+}
+
+export async function getWalletState() {
+  const provider = getBrowserProvider();
+  const accounts = await provider.send('eth_accounts', []);
+  if (!accounts || accounts.length === 0) return null;
+
+  const network = await provider.getNetwork();
+  const chainId = Number(network.chainId);
+  return {
+    address: ethers.getAddress(accounts[0]),
+    chainId,
+    networkName: formatNetworkName(chainId, network.name),
+    isSepolia: chainId === SEPOLIA_CHAIN_ID,
+  };
+}
+
+export async function connectWallet() {
+  const provider = getBrowserProvider();
+  const accounts = await provider.send('eth_requestAccounts', []);
+  if (!accounts || accounts.length === 0) {
+    throw new Error('No wallet account was authorized.');
+  }
+
+  const network = await provider.getNetwork();
+  const chainId = Number(network.chainId);
+  return {
+    address: ethers.getAddress(accounts[0]),
+    chainId,
+    networkName: formatNetworkName(chainId, network.name),
+    isSepolia: chainId === SEPOLIA_CHAIN_ID,
+  };
+}
+
+export async function switchToSepolia() {
+  if (!isMetaMaskAvailable()) {
+    throw new Error('MetaMask was not detected.');
+  }
+  try {
+    await window.ethereum.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: SEPOLIA_CHAIN_ID_HEX }],
+    });
+  } catch (err) {
+    // Error 4902 means Sepolia is not yet added in the wallet
+    if (err.code === 4902) {
+      await window.ethereum.request({
+        method: 'wallet_addEthereumChain',
+        params: [
+          {
+            chainId: SEPOLIA_CHAIN_ID_HEX,
+            chainName: 'Sepolia',
+            nativeCurrency: { name: 'SepoliaETH', symbol: 'ETH', decimals: 18 },
+            rpcUrls: ['https://rpc.sepolia.org'],
+            blockExplorerUrls: ['https://sepolia.etherscan.io'],
+          },
+        ],
+      });
+      return;
+    }
+    throw err;
+  }
+}
+
+function getReadOnlyContract(provider) {
+  return new ethers.Contract(IDENTITY_REGISTRY_ADDRESS, IDENTITY_REGISTRY_ABI, provider);
+}
+
+async function getSignerContract() {
+  const provider = getBrowserProvider();
+  const network = await provider.getNetwork();
+  if (Number(network.chainId) !== SEPOLIA_CHAIN_ID) {
+    throw new Error('Switch your wallet network to Ethereum Sepolia (Chain ID 11155111) before sending transactions.');
+  }
+  const signer = await provider.getSigner();
+  return new ethers.Contract(IDENTITY_REGISTRY_ADDRESS, IDENTITY_REGISTRY_ABI, signer);
+}
+
+/**
+ * Computes a deterministic bytes32 keccak256 commitment from an opaque AegisChain ID (did:aegischain:<uuid>).
+ * Never pass personal information (name, email, passwords) here.
+ */
+export function hashOpaqueIdToCommitment(opaqueId) {
+  return ethers.keccak256(ethers.toUtf8Bytes(opaqueId));
+}
+
+export function isValidBytes32(value) {
+  return ethers.isHexString(value, 32) && value !== ethers.ZeroHash;
+}
+
+export function isValidAddress(value) {
+  return ethers.isAddress(value);
+}
+
+export async function fetchContractOwner() {
+  const provider = getBrowserProvider();
+  const contract = getReadOnlyContract(provider);
+  const owner = await contract.owner();
+  return ethers.getAddress(owner);
+}
+
+/**
+ * Read-only verification and identity lookup for any Ethereum address on Sepolia.
+ */
+export async function inspectAddressIdentity(account) {
+  if (!ethers.isAddress(account)) {
+    throw new Error('Enter a valid Ethereum address (0x...).');
+  }
+
+  const normalized = ethers.getAddress(account);
+  const provider = getBrowserProvider();
+  const contract = getReadOnlyContract(provider);
+
+  const isVerified = await contract.verifyIdentity(normalized);
+
+  try {
+    const [commitment, registeredAt, revoked] = await contract.getIdentity(normalized);
+    return {
+      address: normalized,
+      registered: true,
+      verified: Boolean(isVerified),
+      commitment,
+      registeredAt: Number(registeredAt),
+      revoked: Boolean(revoked),
+    };
+  } catch (err) {
+    const message = parseBlockchainError(err);
+    if (message === CONTRACT_ERROR_MESSAGES.NotRegistered) {
+      return {
+        address: normalized,
+        registered: false,
+        verified: false,
+        commitment: null,
+        registeredAt: null,
+        revoked: false,
+      };
+    }
+    throw err;
+  }
+}
+
+export async function submitRegisterIdentity(commitment) {
+  if (!isValidBytes32(commitment)) {
+    throw new Error('Commitment must be a non-zero 32-byte hex string (0x followed by 64 hex characters).');
+  }
+  const contract = await getSignerContract();
+  return contract.registerIdentity(commitment);
+}
+
+export async function submitRevokeIdentity(account) {
+  if (!ethers.isAddress(account)) {
+    throw new Error('Enter a valid Ethereum address (0x...) to revoke.');
+  }
+  const contract = await getSignerContract();
+  return contract.revokeIdentity(ethers.getAddress(account));
+}

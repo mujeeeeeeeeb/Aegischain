@@ -2,16 +2,18 @@
 
 Secure digital identity creation and authentication, styled as a Neo-Brutalist SaaS product.
 
-AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, and exposes a protected identity dashboard.
+AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments.
 
-> **Honesty note:** `did:aegischain:<UUID>` is a *DID-style identifier used by this project*. It is not a standards-compliant W3C DID, it is not resolvable, and nothing is anchored on a blockchain. The system is a conventional centralized web app today, structured so blockchain features can be added later.
+> **Note on identity & blockchain**: User authentication (bcrypt + JWT + MongoDB) is kept separate from public on-chain identity commitments. The smart contract (`IdentityRegistry`) anchors public `bytes32` commitments on Ethereum Sepolia via browser wallets (MetaMask) without ever storing personal identifiable information (PII) or passwords on-chain.
 
 ## 1. Objectives implemented
 
 1. **Secure digital identity creation and management**: registration, unique `did:aegischain:<UUID>`, MongoDB persistence with timestamps.
 2. **Secure authentication and identity verification**: bcrypt hashing, JWT, auth middleware, protected routes, rate limiting, Helmet headers, login/logout, current-user verification.
 
-Authentication (who are you?) is kept separate from authorization (what may you do?). No authorization or blockchain logic exists yet.
+3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the `IdentityRegistry` smart contract on Ethereum Sepolia (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`), enabling registration of public `bytes32` identity commitments, read-only identity verification/lookup, and owner-only revocation.
+
+Authentication (who are you?) is kept separate from public commitments. No passwords, private keys, or PII are ever stored on-chain.
 
 ## 2. Architecture
 
@@ -26,14 +28,21 @@ Browser (React + Vite)  --/api (Vite proxy in dev)-->  Express API  -->  MongoDB
 
 ## 3. Technology stack
 
-React 18, Vite, React Router 6, plain CSS (design tokens) / Node.js, Express 4, MongoDB, Mongoose, bcryptjs, jsonwebtoken, dotenv, helmet, express-rate-limit, cors.
+React 18, Vite, React Router 6, plain CSS (design tokens), ethers.js v6 / Node.js, Express 4, MongoDB, Mongoose, bcryptjs, jsonwebtoken, dotenv, helmet, express-rate-limit, cors. Smart contract: Solidity on Ethereum Sepolia.
 
 ## 4. Folder structure
 
 ```
 aegischain/
 ├── client/
-│   ├── src/{components,pages,context,services,styles}, App.jsx, main.jsx
+│   ├── src/
+│   │   ├── components/ (Alert, Button, BlockchainRegistry, Logo, etc.)
+│   │   ├── contracts/IdentityRegistry.abi.json
+│   │   ├── services/ (api.js, authService.js, blockchainService.js)
+│   │   ├── pages/ (Dashboard, Landing, Login, Register, NotFound)
+│   │   ├── context/AuthContext.jsx
+│   │   ├── styles/{global,landing}.css
+│   │   ├── App.jsx, main.jsx, config.js
 │   ├── index.html, vite.config.js, package.json
 ├── server/
 │   ├── config/{env,db}.js
@@ -83,13 +92,13 @@ node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 ```
 
 ```env
-PORT=5000
+PORT=5050
 MONGODB_URI=mongodb://127.0.0.1:27017/aegischain
 JWT_SECRET=<paste the generated secret>
 JWT_EXPIRES_IN=1h
 ```
 
-The server refuses to start if `JWT_SECRET` is missing or shorter than 32 characters. `.env` is git-ignored.
+The server refuses to start if `JWT_SECRET` is missing or shorter than 32 characters. `.env` is git-ignored. (Port `5050` is used by default to prevent conflicts with macOS AirPlay Receiver on port `5000`).
 
 ## 9. Start the backend
 
@@ -98,7 +107,7 @@ cd aegischain\server
 npm run dev
 ```
 
-Expect `MongoDB connected` and `AegisChain API listening on http://localhost:5000`.
+Expect `MongoDB connected` (or in-memory MongoDB fallback) and `AegisChain API listening on http://localhost:5050`.
 
 ## 10. Start the frontend
 
@@ -182,16 +191,31 @@ mongosh aegischain --eval "db.users.find({}, {passwordHash: 1, identityId: 1, em
 - No email verification, password reset, MFA or account lockout.
 - Rate limiting is per IP and in-memory (resets on restart, not shared between instances). Behind a proxy, configure `trust proxy`.
 - No automated test suite yet.
-- The identifier is not a W3C DID and nothing is on a blockchain.
 - Footer "Documentation" link points to a placeholder in `client/src/config.js`; set your repository URL.
 
-## 17. Future blockchain integration
+## 17. Blockchain Integration (IdentityRegistry on Ethereum Sepolia)
 
-The auth layer is deliberately independent of the identity layer, so later objectives can add:
+AegisChain integrates with the pre-deployed **IdentityRegistry** smart contract on Ethereum Sepolia testnet:
 
-- Anchoring identity hashes or DID documents on-chain (the immutable `identityId` is the stable key).
-- Wallet linking as an extra credential alongside, not instead of, the existing login.
-- Smart-contract access control as a separate authorization step after authentication.
-- W3C-style Verifiable Credentials issued to an identity.
+- **Contract Address**: `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`
+- **Network**: Ethereum Sepolia (Chain ID: `11155111`, Hex: `0xaa36a7`)
+- **Web3 Library**: `ethers.js` v6 connecting through browser wallet extensions (MetaMask) via `window.ethereum`
 
-None of these exist in this version.
+### Capabilities & Usage:
+1. **Connect Wallet**: Click "Connect Wallet" on `/dashboard` to authorize MetaMask. The interface displays the connected wallet address and verified network.
+2. **Network Validation**: If the wallet is on any network other than Sepolia, the app prompts and provides a one-click "Switch to Sepolia" action.
+3. **Register Identity Commitment (`bytes32`)**:
+   - Submits a commitment hash via `registerIdentity(bytes32 commitment)`.
+   - You can manually enter any `bytes32` hash, or click **"Hash AegisChain ID"** to generate a deterministic keccak256 hash of your opaque `did:aegischain:<UUID>`.
+   - *Requires SepoliaETH* for transaction gas fees.
+4. **Verify & Inspect Address (Read-only)**:
+   - Calls `verifyIdentity(address)` and `getIdentity(address)`.
+   - Displays whether the address is verified active, revoked, or not registered, along with the commitment hash and registration timestamp.
+   - *Free / No gas required*.
+5. **Revoke Identity (Owner-Only)**:
+   - When connected as the contract owner (`owner()`), an administrative revocation panel is revealed to permanently revoke an identity via `revokeIdentity(address)`.
+   - *Requires SepoliaETH*.
+
+### Security & Privacy Rules:
+- **No Private Keys in App**: The frontend never requires, accesses, or stores private keys or seed phrases. All transaction signing occurs exclusively in the user's browser wallet (MetaMask).
+- **No PII on Blockchain**: Personal details (name, email, password hashes) are never written to the blockchain—only opaque, irreversible `bytes32` commitment hashes.
