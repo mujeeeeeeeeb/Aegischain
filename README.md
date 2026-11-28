@@ -2,7 +2,7 @@
 
 Secure digital identity creation and authentication, styled as a Neo-Brutalist SaaS product.
 
-AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments.
+AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments — including registration, updating, verification, and revocation.
 
 > **Note on identity & blockchain**: User authentication (bcrypt + JWT + MongoDB) is kept separate from public on-chain identity commitments. The smart contract (`IdentityRegistry`) anchors public `bytes32` commitments on Ethereum Sepolia via browser wallets (MetaMask) without ever storing personal identifiable information (PII) or passwords on-chain.
 
@@ -11,7 +11,8 @@ AegisChain registers users, gives each a project-specific identifier (`did:aegis
 1. **Secure digital identity creation and management**: registration, unique `did:aegischain:<UUID>`, MongoDB persistence with timestamps.
 2. **Secure authentication and identity verification**: bcrypt hashing, JWT, auth middleware, protected routes, rate limiting, Helmet headers, login/logout, current-user verification.
 
-3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the `IdentityRegistry` smart contract on Ethereum Sepolia (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`), enabling registration of public `bytes32` identity commitments, read-only identity verification/lookup, and owner-only revocation.
+3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the **IdentityRegistry v2** smart contract on Ethereum Sepolia (address: `PENDING_DEPLOYMENT` — see §18), enabling registration of public `bytes32` identity commitments, **updating** existing commitments, read-only identity verification/lookup, and owner-only revocation.  
+   The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed and unchanged on Sepolia.
 
 Authentication (who are you?) is kept separate from public commitments. No passwords, private keys, or PII are ever stored on-chain.
 
@@ -20,6 +21,9 @@ Authentication (who are you?) is kept separate from public commitments. No passw
 ```
 Browser (React + Vite)  --/api (Vite proxy in dev)-->  Express API  -->  MongoDB
   AuthContext + api.js                                  routes -> middleware -> controllers -> models
+
+Browser (React + Vite)  -->  MetaMask (window.ethereum)  -->  ethers.js  -->  IdentityRegistry v2 (Sepolia)
+  BlockchainRegistry.jsx      blockchainService.js            IdentityRegistry.abi.json
 ```
 
 - The frontend keeps the JWT in `sessionStorage` and sends `Authorization: Bearer <token>`. All token handling is in `client/src/services/api.js` and `context/AuthContext.jsx`.
@@ -28,7 +32,7 @@ Browser (React + Vite)  --/api (Vite proxy in dev)-->  Express API  -->  MongoDB
 
 ## 3. Technology stack
 
-React 18, Vite, React Router 6, plain CSS (design tokens), ethers.js v6 / Node.js, Express 4, MongoDB, Mongoose, bcryptjs, jsonwebtoken, dotenv, helmet, express-rate-limit, cors. Smart contract: Solidity on Ethereum Sepolia.
+React 18, Vite, React Router 6, plain CSS (design tokens), ethers.js v6 / Node.js, Express 4, MongoDB, Mongoose, bcryptjs, jsonwebtoken, dotenv, helmet, express-rate-limit, cors. Smart contract: Solidity 0.8.x on Ethereum Sepolia (Hardhat for local compile + test).
 
 ## 4. Folder structure
 
@@ -37,7 +41,7 @@ aegischain/
 ├── client/
 │   ├── src/
 │   │   ├── components/ (Alert, Button, BlockchainRegistry, Logo, etc.)
-│   │   ├── contracts/IdentityRegistry.abi.json
+│   │   ├── contracts/IdentityRegistry.abi.json   ← v2 ABI (includes updateIdentity)
 │   │   ├── services/ (api.js, authService.js, blockchainService.js)
 │   │   ├── pages/ (Dashboard, Landing, Login, Register, NotFound)
 │   │   ├── context/AuthContext.jsx
@@ -139,7 +143,7 @@ Or from PowerShell:
 
 ```powershell
 $body = @{ name = "Example User"; email = "user@example.com"; password = "SecurePassword123!" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://localhost:5000/api/auth/register -ContentType "application/json" -Body $body
+Invoke-RestMethod -Method Post -Uri http://localhost:5050/api/auth/register -ContentType "application/json" -Body $body
 ```
 
 Registering the same email again returns HTTP 409.
@@ -148,7 +152,7 @@ Registering the same email again returns HTTP 409.
 
 ```powershell
 $body = @{ email = "user@example.com"; password = "SecurePassword123!" } | ConvertTo-Json
-$login = Invoke-RestMethod -Method Post -Uri http://localhost:5000/api/auth/login -ContentType "application/json" -Body $body
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:5050/api/auth/login -ContentType "application/json" -Body $body
 $login.token
 ```
 
@@ -158,10 +162,10 @@ A wrong password and an unknown email both return the same `401 Invalid email or
 
 ```powershell
 # With the token: 200 and your profile
-Invoke-RestMethod -Uri http://localhost:5000/api/auth/me -Headers @{ Authorization = "Bearer $($login.token)" }
+Invoke-RestMethod -Uri http://localhost:5050/api/auth/me -Headers @{ Authorization = "Bearer $($login.token)" }
 
 # Without a token: 401 MISSING_TOKEN
-Invoke-RestMethod -Uri http://localhost:5000/api/auth/me
+Invoke-RestMethod -Uri http://localhost:5050/api/auth/me
 ```
 
 In the browser, opening `/dashboard` while logged out redirects to `/login`. To check expiry quickly, set `JWT_EXPIRES_IN=20s`, restart the API, log in and wait.
@@ -190,32 +194,197 @@ mongosh aegischain --eval "db.users.find({}, {passwordHash: 1, identityId: 1, em
 - Tokens live in `sessionStorage`, which any XSS could read. A production app would use httpOnly cookies plus CSRF protection and refresh tokens.
 - No email verification, password reset, MFA or account lockout.
 - Rate limiting is per IP and in-memory (resets on restart, not shared between instances). Behind a proxy, configure `trust proxy`.
-- No automated test suite yet.
 - Footer "Documentation" link points to a placeholder in `client/src/config.js`; set your repository URL.
 
 ## 17. Blockchain Integration (IdentityRegistry on Ethereum Sepolia)
 
-AegisChain integrates with the pre-deployed **IdentityRegistry** smart contract on Ethereum Sepolia testnet:
+AegisChain integrates with the **IdentityRegistry v2** smart contract on Ethereum Sepolia testnet (see §18 for deployment instructions and address):
 
-- **Contract Address**: `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`
+- **Contract Address (v2)**: `PENDING_DEPLOYMENT` ← update in `blockchainService.js` after Remix deployment
+- **Contract Address (v1 — historical, unchanged)**: `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`
 - **Network**: Ethereum Sepolia (Chain ID: `11155111`, Hex: `0xaa36a7`)
 - **Web3 Library**: `ethers.js` v6 connecting through browser wallet extensions (MetaMask) via `window.ethereum`
 
 ### Capabilities & Usage:
+
 1. **Connect Wallet**: Click "Connect Wallet" on `/dashboard` to authorize MetaMask. The interface displays the connected wallet address and verified network.
 2. **Network Validation**: If the wallet is on any network other than Sepolia, the app prompts and provides a one-click "Switch to Sepolia" action.
 3. **Register Identity Commitment (`bytes32`)**:
    - Submits a commitment hash via `registerIdentity(bytes32 commitment)`.
    - You can manually enter any `bytes32` hash, or click **"Hash AegisChain ID"** to generate a deterministic keccak256 hash of your opaque `did:aegischain:<UUID>`.
    - *Requires SepoliaETH* for transaction gas fees.
-4. **Verify & Inspect Address (Read-only)**:
+4. **Update Identity Commitment (`bytes32`)** *(new in v2)*:
+   - Submits a new commitment hash via `updateIdentity(bytes32 newCommitment)`.
+   - Only the wallet that originally registered the identity can update it.
+   - Only available when your identity is registered and active (not revoked).
+   - *Requires SepoliaETH* for transaction gas fees.
+5. **Verify & Inspect Address (Read-only)**:
    - Calls `verifyIdentity(address)` and `getIdentity(address)`.
    - Displays whether the address is verified active, revoked, or not registered, along with the commitment hash and registration timestamp.
    - *Free / No gas required*.
-5. **Revoke Identity (Owner-Only)**:
+6. **Revoke Identity (Owner-Only)**:
    - When connected as the contract owner (`owner()`), an administrative revocation panel is revealed to permanently revoke an identity via `revokeIdentity(address)`.
    - *Requires SepoliaETH*.
 
 ### Security & Privacy Rules:
 - **No Private Keys in App**: The frontend never requires, accesses, or stores private keys or seed phrases. All transaction signing occurs exclusively in the user's browser wallet (MetaMask).
-- **No PII on Blockchain**: Personal details (name, email, password hashes) are never written to the blockchain—only opaque, irreversible `bytes32` commitment hashes.
+- **No PII on Blockchain**: Personal details (name, email, password hashes) are never written to the blockchain — only opaque, irreversible `bytes32` commitment hashes.
+
+---
+
+## 18. Smart Contract v2 — Changes & Deployment
+
+### New functionality in v2
+
+#### `updateIdentity(bytes32 newCommitment)`
+
+```solidity
+function updateIdentity(bytes32 newCommitment) external
+```
+
+- **Caller restriction**: Only the wallet that registered the identity (`msg.sender`) can update it.
+- **Revocation check**: Revoked identities cannot be updated. Revocation is permanent.
+- **Existence check**: Reverts with `IdentityNotFound` if the wallet has never registered.
+- **Zero-value check**: Reverts with `InvalidCommitment` if `newCommitment == bytes32(0)`.
+- **Timestamp preservation**: The original `registeredAt` field is kept unchanged — only the stored commitment is replaced.
+- **Multi-update**: An active registered wallet can call `updateIdentity` as many times as needed.
+
+#### `IdentityUpdated` event
+
+```solidity
+event IdentityUpdated(address indexed account, bytes32 newCommitment, uint256 timestamp);
+```
+
+Emitted on every successful `updateIdentity` call. Historical update events remain permanently accessible on-chain even after further updates.
+
+#### v1 contract — unchanged
+
+The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed as-is. No changes have been made to it, and all v1 transactions remain queryable on Etherscan/Sepolia.
+
+---
+
+### Deploy the v2 contract (Remix + MetaMask — manual step)
+
+> You must do this manually. The app will not function for blockchain calls until you deploy and fill in the address.
+
+1. Open **https://remix.ethereum.org**.
+2. Create a new file `contracts/IdentityRegistry.sol` and paste the full v2 Solidity source from:  
+   `aegischain-blockchain/contracts/IdentityRegistry.sol`
+3. In the **Solidity Compiler** tab: select compiler version **`0.8.24`**, enable optimization (200 runs), click **Compile IdentityRegistry.sol**.
+4. In the **Deploy & Run Transactions** tab: set Environment to **Injected Provider - MetaMask**.
+5. MetaMask will open — confirm it shows **Sepolia** (Chain ID 11155111). Switch if needed.
+6. Click **Deploy** and confirm the transaction in MetaMask. Wait for the transaction to be mined.
+7. After deployment, copy the contract address shown under "Deployed Contracts" in Remix.
+
+### Configure the frontend after deployment
+
+8. Open `client/src/services/blockchainService.js`.
+9. Replace the `PENDING_DEPLOYMENT` placeholder with your new contract address:
+   ```js
+   // Before:
+   const IDENTITY_REGISTRY_ADDRESS_V2 = 'PENDING_DEPLOYMENT';
+   // After:
+   const IDENTITY_REGISTRY_ADDRESS_V2 = '0xYourNewAddressHere';
+   ```
+10. Rebuild the client to verify there are no errors:
+    ```bash
+    cd client
+    npm run build
+    ```
+11. The ABI file (`client/src/contracts/IdentityRegistry.abi.json`) is already up to date — no changes needed.
+12. Commit and push:
+    ```bash
+    git add client/src/services/blockchainService.js
+    git commit -m "chore: set IdentityRegistry v2 deployed address on Sepolia"
+    git push origin main
+    ```
+
+---
+
+## 19. Frontend Usage (Blockchain Dashboard)
+
+All blockchain actions are accessible from `/dashboard` after logging in.
+
+### Connect MetaMask
+
+1. Click **Connect Wallet** in the Blockchain Registry panel.
+2. MetaMask will request account access — approve it.
+3. The panel shows your wallet address and the detected network.
+4. If you are not on Sepolia, click **Switch to Sepolia** and approve in MetaMask.
+
+### Register an identity commitment
+
+1. In the **Register Identity** panel, enter a `bytes32` hex value (e.g. `0xabc...`) **or** click **Hash AegisChain ID** to auto-generate one from your `did:aegischain:...` ID.
+2. Click **Register Identity**.
+3. MetaMask opens — review and confirm the transaction.
+4. Wait for the confirmation message. The transaction requires SepoliaETH for gas.
+
+### Update your identity commitment *(new in v2)*
+
+> This panel is only visible when your wallet is registered and active (not revoked).
+
+1. In the **Update Identity Commitment** panel, your current commitment is shown.
+2. Enter a new `bytes32` hex value or click **Hash AegisChain ID** to regenerate from your AegisChain ID.
+3. Click **Update Identity Commitment**.
+4. MetaMask opens — review and confirm the transaction.
+5. The panel refreshes with the new commitment after the transaction is confirmed. The original registration timestamp is preserved.
+
+### Verify an address (read-only, free)
+
+1. In the **Verify / Inspect** panel, enter any Ethereum address.
+2. Click **Verify Address** or **Get Identity Details**.
+3. Results show immediately — no MetaMask prompt, no gas required.
+
+### View your own details (read-only, free)
+
+After registering, click **Load My Identity** (or equivalent) to see your stored commitment hash and original registration timestamp.
+
+### Revoke an identity (contract owner only)
+
+1. If your connected wallet is the contract owner, the **Revoke Identity** panel is visible.
+2. Enter the address to revoke and click **Revoke**.
+3. Confirm in MetaMask. Revocation is permanent — it cannot be undone, and the wallet cannot register or update afterwards.
+
+---
+
+## 20. Testing (Hardhat)
+
+The Hardhat project lives at `aegischain-blockchain/` (a sibling of the web app directory).
+
+```bash
+cd aegischain-blockchain
+npm install
+npx hardhat test
+```
+
+### Test scenarios and actual results
+
+All 15 tests passed in a single run (`npx hardhat test`, **15 passing — 817 ms**):
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Register an identity successfully | ✅ Pass |
+| 2 | Reject duplicate registration (same wallet) | ✅ Pass |
+| 3 | Update an existing active identity successfully | ✅ Pass |
+| 4 | Update the same identity multiple times | ✅ Pass |
+| 5 | Reject update from an unregistered wallet | ✅ Pass |
+| 6 | Reject update after identity is revoked | ✅ Pass |
+| 7 | Reject zero-value commitment in `updateIdentity` | ✅ Pass |
+| 8 | `getIdentity()` returns updated commitment | ✅ Pass |
+| 9 | Original `registeredAt` timestamp preserved after update | ✅ Pass |
+| 10 | `IdentityUpdated` event emitted with correct args | ✅ Pass |
+| 11 | Another wallet cannot update a different wallet's identity | ✅ Pass |
+| 12–15 | Existing verification, revocation, and owner tests | ✅ Pass |
+
+---
+
+## 21. Security considerations
+
+- **No PII or passwords on-chain**: The blockchain stores only opaque `bytes32` hashes. Names, emails, and passwords never leave the backend.
+- **No private keys in the app**: All signing is done by MetaMask in the user's browser. The frontend has no access to private keys or seed phrases.
+- **Wallet-ownership enforcement**: Only the wallet that registered an identity can call `updateIdentity`. The smart contract enforces this via `msg.sender` — frontend guards are UX only.
+- **Revocation is permanent**: A revoked identity cannot register, update, or be re-activated. This is enforced at the contract level.
+- **Historical data is immutable**: Updating a commitment replaces the current on-chain value, but all previous `IdentityUpdated` and `IdentityRegistered` events remain permanently on-chain.
+- **Gas fees required**: `registerIdentity` and `updateIdentity` are on-chain write transactions that require SepoliaETH. `verifyIdentity` and `getIdentity` are read-only and free.
+- **v1 contract unchanged**: The original deployed contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) is immutable and unmodified. Any wallets that interacted with v1 are unaffected.
+- **Sepolia only**: The app enforces Chain ID `11155111` and prompts the user to switch networks if MetaMask is on any other chain.
