@@ -11,7 +11,7 @@ AegisChain registers users, gives each a project-specific identifier (`did:aegis
 1. **Secure digital identity creation and management**: registration, unique `did:aegischain:<UUID>`, MongoDB persistence with timestamps.
 2. **Secure authentication and identity verification**: bcrypt hashing, JWT, auth middleware, protected routes, rate limiting, Helmet headers, login/logout, current-user verification.
 
-3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the **IdentityRegistry v2** smart contract on Ethereum Sepolia (address: `PENDING_DEPLOYMENT` — see §18), enabling registration of public `bytes32` identity commitments, **updating** existing commitments, read-only identity verification/lookup, and owner-only revocation.  
+3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the **IdentityRegistry v2** smart contract on Ethereum Sepolia (`0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` — see §18), enabling registration of public `bytes32` identity commitments, **updating** existing commitments, read-only identity verification/lookup, and owner-only revocation.  
    The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed and unchanged on Sepolia.
 
 Authentication (who are you?) is kept separate from public commitments. No passwords, private keys, or PII are ever stored on-chain.
@@ -200,7 +200,7 @@ mongosh aegischain --eval "db.users.find({}, {passwordHash: 1, identityId: 1, em
 
 AegisChain integrates with the **IdentityRegistry v2** smart contract on Ethereum Sepolia testnet (see §18 for deployment instructions and address):
 
-- **Contract Address (v2)**: `PENDING_DEPLOYMENT` ← update in `blockchainService.js` after Remix deployment
+- **Contract Address (v2)**: `0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` (deployed on Ethereum Sepolia)
 - **Contract Address (v1 — historical, unchanged)**: `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`
 - **Network**: Ethereum Sepolia (Chain ID: `11155111`, Hex: `0xaa36a7`)
 - **Web3 Library**: `ethers.js` v6 connecting through browser wallet extensions (MetaMask) via `window.ethereum`

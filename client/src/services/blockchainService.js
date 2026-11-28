@@ -7,22 +7,22 @@ export const IDENTITY_REGISTRY_ADDRESS_V1 = '0x6691D13BE3B81a8BF4550e2eeADE11ED6
 
 // v2 (upgraded contract with updateIdentity support):
 // Replace PENDING_DEPLOYMENT with the address printed by Remix after you deploy.
-export const IDENTITY_REGISTRY_ADDRESS_V2 = 'PENDING_DEPLOYMENT';
+export const IDENTITY_REGISTRY_ADDRESS_V2 = '0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874';
 
 // Active address used by all contract calls. Switch to V2 after deployment.
 export const IDENTITY_REGISTRY_ADDRESS = IDENTITY_REGISTRY_ADDRESS_V2;
 
-export const SEPOLIA_CHAIN_ID     = 11155111;
+export const SEPOLIA_CHAIN_ID = 11155111;
 export const SEPOLIA_CHAIN_ID_HEX = '0xaa36a7';
 
 // ── Custom error messages (mirrors contract custom errors) ────────────────────
 const CONTRACT_ERROR_MESSAGES = {
   AlreadyRegistered: 'This wallet address has already registered an on-chain identity commitment.',
-  EmptyCommitment:   'Commitment cannot be zero (0x000...000). Provide a valid non-zero bytes32 hash.',
-  IdentityRevoked:   'This identity has already been permanently revoked.',
-  NotOwner:          'Only the IdentityRegistry contract owner can perform this action.',
-  NotRegistered:     'No on-chain identity is registered for this address.',
-  ZeroAddress:       'The target Ethereum address cannot be the zero address.',
+  EmptyCommitment: 'Commitment cannot be zero (0x000...000). Provide a valid non-zero bytes32 hash.',
+  IdentityRevoked: 'This identity has already been permanently revoked.',
+  NotOwner: 'Only the IdentityRegistry contract owner can perform this action.',
+  NotRegistered: 'No on-chain identity is registered for this address.',
+  ZeroAddress: 'The target Ethereum address cannot be the zero address.',
 };
 
 const registryInterface = new ethers.Interface(IDENTITY_REGISTRY_ABI);
@@ -88,10 +88,10 @@ export async function getWalletState() {
   const network = await provider.getNetwork();
   const chainId = Number(network.chainId);
   return {
-    address:     ethers.getAddress(accounts[0]),
+    address: ethers.getAddress(accounts[0]),
     chainId,
     networkName: formatNetworkName(chainId, network.name),
-    isSepolia:   chainId === SEPOLIA_CHAIN_ID,
+    isSepolia: chainId === SEPOLIA_CHAIN_ID,
   };
 }
 
@@ -105,10 +105,10 @@ export async function connectWallet() {
   const network = await provider.getNetwork();
   const chainId = Number(network.chainId);
   return {
-    address:     ethers.getAddress(accounts[0]),
+    address: ethers.getAddress(accounts[0]),
     chainId,
     networkName: formatNetworkName(chainId, network.name),
-    isSepolia:   chainId === SEPOLIA_CHAIN_ID,
+    isSepolia: chainId === SEPOLIA_CHAIN_ID,
   };
 }
 
@@ -124,10 +124,10 @@ export async function switchToSepolia() {
       await window.ethereum.request({
         method: 'wallet_addEthereumChain',
         params: [{
-          chainId:         SEPOLIA_CHAIN_ID_HEX,
-          chainName:       'Sepolia',
-          nativeCurrency:  { name: 'SepoliaETH', symbol: 'ETH', decimals: 18 },
-          rpcUrls:         ['https://rpc.sepolia.org'],
+          chainId: SEPOLIA_CHAIN_ID_HEX,
+          chainName: 'Sepolia',
+          nativeCurrency: { name: 'SepoliaETH', symbol: 'ETH', decimals: 18 },
+          rpcUrls: ['https://rpc.sepolia.org'],
           blockExplorerUrls: ['https://sepolia.etherscan.io'],
         }],
       });
@@ -145,7 +145,7 @@ function getReadOnlyContract(provider) {
 
 async function getSignerContract() {
   const provider = getBrowserProvider();
-  const network  = await provider.getNetwork();
+  const network = await provider.getNetwork();
   if (Number(network.chainId) !== SEPOLIA_CHAIN_ID) {
     throw new Error(
       'Switch your wallet network to Ethereum Sepolia (Chain ID 11155111) before sending transactions.'
@@ -176,9 +176,9 @@ export function isValidAddress(value) {
 // ── Read-only contract calls ──────────────────────────────────────────────────
 
 export async function fetchContractOwner() {
-  const provider  = getBrowserProvider();
-  const contract  = getReadOnlyContract(provider);
-  const owner     = await contract.owner();
+  const provider = getBrowserProvider();
+  const contract = getReadOnlyContract(provider);
+  const owner = await contract.owner();
   return ethers.getAddress(owner);
 }
 
@@ -191,31 +191,31 @@ export async function inspectAddressIdentity(account) {
   }
 
   const normalized = ethers.getAddress(account);
-  const provider   = getBrowserProvider();
-  const contract   = getReadOnlyContract(provider);
+  const provider = getBrowserProvider();
+  const contract = getReadOnlyContract(provider);
 
   const isVerified = await contract.verifyIdentity(normalized);
 
   try {
     const [commitment, registeredAt, revoked] = await contract.getIdentity(normalized);
     return {
-      address:     normalized,
-      registered:  true,
-      verified:    Boolean(isVerified),
+      address: normalized,
+      registered: true,
+      verified: Boolean(isVerified),
       commitment,
       registeredAt: Number(registeredAt),
-      revoked:     Boolean(revoked),
+      revoked: Boolean(revoked),
     };
   } catch (err) {
     const message = parseBlockchainError(err);
     if (message === CONTRACT_ERROR_MESSAGES.NotRegistered) {
       return {
-        address:     normalized,
-        registered:  false,
-        verified:    false,
-        commitment:  null,
+        address: normalized,
+        registered: false,
+        verified: false,
+        commitment: null,
         registeredAt: null,
-        revoked:     false,
+        revoked: false,
       };
     }
     throw err;
