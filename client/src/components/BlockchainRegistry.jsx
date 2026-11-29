@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   IDENTITY_REGISTRY_ADDRESS,
   IDENTITY_REGISTRY_ADDRESS_V1,
@@ -12,11 +12,14 @@ import {
   isValidAddress,
   isValidBytes32,
   parseBlockchainError,
+  signChallengeMessage,
   submitRegisterIdentity,
   submitRevokeIdentity,
   submitUpdateIdentity,
   switchToSepolia,
+  verifyLinkedIdentityOnChain,
 } from '../services/blockchainService.js';
+import { walletService } from '../services/walletService.js';
 import Alert from './Alert.jsx';
 import Button from './Button.jsx';
 import CopyButton from './CopyButton.jsx';
@@ -35,12 +38,21 @@ function EtherscanLink({ txHash }) {
   );
 }
 
-export default function BlockchainRegistry({ userIdentityId }) {
+export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress, onWalletLinked }) {
   const [wallet, setWallet]               = useState(null);
   const [contractOwner, setContractOwner] = useState(null);
   const [connecting, setConnecting]       = useState(false);
   const [switching, setSwitching]         = useState(false);
   const [walletError, setWalletError]     = useState('');
+
+  // Wallet linking (Phase 3)
+  const [linkStatus, setLinkStatus]         = useState(null);
+
+  // Verification engine (Phase 3)
+  const [engineResult, setEngineResult]     = useState(null);
+  const [engineLoading, setEngineLoading]   = useState(false);
+  const [engineError, setEngineError]       = useState('');
+  const engineRequestIdRef                  = useRef(0);
 
   // Register panel
   const [commitmentInput, setCommitmentInput]   = useState('');
@@ -70,10 +82,36 @@ export default function BlockchainRegistry({ userIdentityId }) {
 
   // ── Context loader ──────────────────────────────────────────────────────────
 
+  const runVerificationEngine = useCallback(async () => {
+    const requestId = ++engineRequestIdRef.current;
+    if (!linkedWalletAddress || !wallet?.isSepolia) {
+      setEngineResult(null);
+      return;
+    }
+    setEngineLoading(true);
+    setEngineError('');
+    try {
+      const result = await verifyLinkedIdentityOnChain({
+        identityId: userIdentityId,
+        walletAddress: linkedWalletAddress,
+      });
+      if (requestId !== engineRequestIdRef.current) return;
+      setEngineResult(result);
+    } catch (err) {
+      if (requestId !== engineRequestIdRef.current) return;
+      setEngineError(parseBlockchainError(err));
+    } finally {
+      if (requestId === engineRequestIdRef.current) {
+        setEngineLoading(false);
+      }
+    }
+  }, [linkedWalletAddress, userIdentityId, wallet?.isSepolia]);
+
   const loadSepoliaContext = useCallback(async (walletState) => {
     if (!walletState?.isSepolia) {
       setContractOwner(null);
       setLookupResult(null);
+      setEngineResult(null);
       return;
     }
     try {
@@ -94,6 +132,14 @@ export default function BlockchainRegistry({ userIdentityId }) {
       setLookupLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (wallet?.isSepolia && linkedWalletAddress) {
+      runVerificationEngine();
+    } else {
+      setEngineResult(null);
+    }
+  }, [wallet?.isSepolia, linkedWalletAddress, runVerificationEngine]);
 
   // ── MetaMask event listeners ────────────────────────────────────────────────
 
@@ -183,6 +229,22 @@ export default function BlockchainRegistry({ userIdentityId }) {
     }
   }
 
+  async function handleLinkWallet() {
+    if (!wallet?.address) return;
+    setLinkStatus({ type: 'pending', message: 'Requesting verification challenge from server...' });
+    try {
+      const challenge = await walletService.requestChallenge(wallet.address);
+      setLinkStatus({ type: 'pending', message: 'Waiting for MetaMask signature (no gas required)...' });
+      const { signature } = await signChallengeMessage(challenge.message);
+      setLinkStatus({ type: 'pending', message: 'Verifying signature on AegisChain server...' });
+      await walletService.verifyChallenge({ challengeId: challenge.challengeId, signature });
+      await onWalletLinked?.();
+      setLinkStatus({ type: 'success', message: `Wallet ${wallet.address} verified and linked to your AegisChain DID.` });
+    } catch (err) {
+      setLinkStatus({ type: 'error', message: parseBlockchainError(err) });
+    }
+  }
+
   // ── Commitment helpers ──────────────────────────────────────────────────────
 
   function handleGenerateCommitment() {
@@ -217,6 +279,7 @@ export default function BlockchainRegistry({ userIdentityId }) {
         setLookupResult(details);
         setLookupAddress(wallet.address);
       }
+      await runVerificationEngine();
     } catch (err) {
       setRegisterStatus({ type: 'error', message: parseBlockchainError(err) });
     }
@@ -253,6 +316,7 @@ export default function BlockchainRegistry({ userIdentityId }) {
         setLookupResult(details);
         setLookupAddress(wallet.address);
       }
+      await runVerificationEngine();
     } catch (err) {
       setUpdateStatus({ type: 'error', message: parseBlockchainError(err) });
     }
@@ -298,6 +362,7 @@ export default function BlockchainRegistry({ userIdentityId }) {
         const details = await inspectAddressIdentity(target);
         setLookupResult(details);
       }
+      await runVerificationEngine();
     } catch (err) {
       setRevokeStatus({ type: 'error', message: parseBlockchainError(err) });
     }
@@ -308,6 +373,13 @@ export default function BlockchainRegistry({ userIdentityId }) {
   const registerBusy = registerStatus?.type === 'pending';
   const updateBusy   = updateStatus?.type === 'pending';
   const revokeBusy   = revokeStatus?.type === 'pending';
+  const linkBusy     = linkStatus?.type === 'pending';
+
+  const walletMatchesLinked = Boolean(
+    wallet?.address &&
+    linkedWalletAddress &&
+    wallet.address.toLowerCase() === linkedWalletAddress.toLowerCase()
+  );
 
   // Show Update panel only when wallet identity is registered and not revoked
   const walletIsRegisteredAndActive =
@@ -368,8 +440,54 @@ export default function BlockchainRegistry({ userIdentityId }) {
               <dt>Network</dt>
               <dd>{wallet.networkName}</dd>
             </div>
+            <div>
+              <dt>Linked Account Wallet</dt>
+              <dd className="chain-mono wrap">
+                {linkedWalletAddress ? <code>{linkedWalletAddress}</code> : 'Not Linked'}
+              </dd>
+            </div>
           </dl>
           <CopyButton value={wallet.address} />
+        </div>
+      )}
+
+      {/* Phase 3: Wallet Linking (off-chain signature) */}
+      {wallet && (
+        <div className="card chain-panel chain-panel--full">
+          <h3>Link Wallet to AegisChain DID</h3>
+          {!linkedWalletAddress ? (
+            <>
+              <p className="muted chain-panel__desc">
+                Cryptographically prove ownership of <code>{wallet.address}</code> by signing a
+                single-use server challenge in MetaMask. No gas or on-chain transaction required.
+              </p>
+              <div className="chain-panel__actions">
+                <Button type="button" variant="yellow" size="sm" onClick={handleLinkWallet} disabled={linkBusy}>
+                  {linkBusy ? 'VERIFYING SIGNATURE...' : 'LINK WALLET TO AEGISCHAIN ID'}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <p className="muted chain-panel__desc">
+              {walletMatchesLinked
+                ? 'Your connected MetaMask wallet is verified and linked to this AegisChain account.'
+                : `This AegisChain account is linked to ${linkedWalletAddress}. Switch MetaMask to that account to manage its on-chain identity.`}
+            </p>
+          )}
+          {linkStatus && (
+            <Alert
+              type={linkStatus.type === 'error' ? 'error' : 'success'}
+              title={
+                linkStatus.type === 'pending'
+                  ? 'Verification Pending'
+                  : linkStatus.type === 'success'
+                    ? 'Wallet Linked'
+                    : 'Wallet Linking Failed'
+              }
+            >
+              {linkStatus.message}
+            </Alert>
+          )}
         </div>
       )}
 
@@ -389,6 +507,48 @@ export default function BlockchainRegistry({ userIdentityId }) {
 
       {wallet && wallet.isSepolia && (
         <div className="chain-grid">
+
+          {/* ── Phase 3: Identity Verification Engine ─────────────────────── */}
+          <div className="card chain-panel chain-panel--full">
+            <h3>Identity Verification Engine</h3>
+            <p className="muted chain-panel__desc">
+              Verifies your AegisChain DID against your linked wallet&apos;s on-chain commitment on
+              IdentityRegistry V2 (read-only, no gas).
+            </p>
+            {!linkedWalletAddress ? (
+              <Alert type="error" title="Wallet Not Linked">
+                Link your Ethereum wallet above to run end-to-end DID verification.
+              </Alert>
+            ) : (
+              <>
+                <div className="chain-panel__actions">
+                  <Button type="button" variant="white" size="sm" onClick={runVerificationEngine} disabled={engineLoading}>
+                    {engineLoading ? 'VERIFYING...' : 'RUN VERIFICATION ENGINE'}
+                  </Button>
+                </div>
+                {engineError && <Alert type="error" title="Verification Error">{engineError}</Alert>}
+                {engineResult && (
+                  <div className="chain-result">
+                    <div className="chain-result__status">
+                      <span className="label">Engine Status</span>
+                      <span className="pill">{engineResult.status}</span>
+                    </div>
+                    <p className="muted chain-panel__desc">{engineResult.message}</p>
+                    <dl className="details chain-result__details">
+                      <div><dt>Linked Wallet</dt><dd className="wrap"><code>{linkedWalletAddress}</code></dd></div>
+                      <div><dt>Expected DID Commitment</dt><dd className="wrap"><code>{engineResult.expectedCommitment}</code></dd></div>
+                      {engineResult.onChain?.registered && (
+                        <>
+                          <div><dt>On-Chain Commitment</dt><dd className="wrap"><code>{engineResult.onChain.commitment}</code></dd></div>
+                          <div><dt>Revoked</dt><dd>{engineResult.onChain.revoked ? 'Yes (permanent)' : 'No'}</dd></div>
+                        </>
+                      )}
+                    </dl>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
 
           {/* ── Register ─────────────────────────────────────────────────── */}
           <form className="card chain-panel" onSubmit={handleRegister}>

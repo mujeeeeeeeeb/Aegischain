@@ -9,7 +9,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 const SECURITY_ITEMS = ['Password Protected', 'Identity Created', 'Authentication Verified', 'Protected Session'];
 
 export default function Dashboard() {
-  const { user, session, logout } = useAuth();
+  const { user, session, logout, verifySession } = useAuth();
   const navigate = useNavigate();
 
   function handleLogout() {
@@ -53,6 +53,7 @@ export default function Dashboard() {
               <div><dt>Email</dt><dd className="wrap">{user.email}</dd></div>
               <div><dt>Status</dt><dd><span className="pill">ACTIVE</span></dd></div>
               <div><dt>Authentication</dt><dd><span className="pill">VERIFIED</span></dd></div>
+              <div><dt>Linked Wallet</dt><dd className="wrap">{user.walletAddress ? <code>{user.walletAddress}</code> : 'Not Linked'}</dd></div>
               <div><dt>Session expires</dt><dd>{expires}</dd></div>
             </dl>
           </section>
@@ -75,7 +76,11 @@ export default function Dashboard() {
           Logging out clears the token on this device. The server does not revoke already-issued tokens yet, so a copied token stays valid until it expires.
         </p>
 
-        <BlockchainRegistry userIdentityId={user.identityId} />
+        <BlockchainRegistry
+          userIdentityId={user.identityId}
+          linkedWalletAddress={user.walletAddress}
+          onWalletLinked={verifySession}
+        />
       </main>
     </div>
   );

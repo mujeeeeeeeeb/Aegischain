@@ -2,7 +2,7 @@
 
 Secure digital identity creation and authentication, styled as a Neo-Brutalist SaaS product.
 
-AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments — including registration, updating, verification, and revocation.
+AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, enables cryptographic wallet linking via single-use EIP-191 challenges, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments — including registration, updating, verification, revocation, and automated on-chain DID verification.
 
 > **Note on identity & blockchain**: User authentication (bcrypt + JWT + MongoDB) is kept separate from public on-chain identity commitments. The smart contract (`IdentityRegistry`) anchors public `bytes32` commitments on Ethereum Sepolia via browser wallets (MetaMask) without ever storing personal identifiable information (PII) or passwords on-chain.
 
@@ -13,6 +13,7 @@ AegisChain registers users, gives each a project-specific identifier (`did:aegis
 
 3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the **IdentityRegistry v2** smart contract on Ethereum Sepolia (`0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` — see §18), enabling registration of public `bytes32` identity commitments, **updating** existing commitments, read-only identity verification/lookup, and owner-only revocation.  
    The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed and unchanged on Sepolia.
+4. **Cryptographic wallet linking & Identity Verification Engine**: links an authenticated user's AegisChain account (DID) to their Ethereum wallet via a single-use EIP-191 challenge verified server-side with `ethers.js`, and verifies that the linked wallet's on-chain commitment matches the user's DID.
 
 Authentication (who are you?) is kept separate from public commitments. No passwords, private keys, or PII are ever stored on-chain.
 
@@ -42,7 +43,7 @@ aegischain/
 │   ├── src/
 │   │   ├── components/ (Alert, Button, BlockchainRegistry, Logo, etc.)
 │   │   ├── contracts/IdentityRegistry.abi.json   ← v2 ABI (includes updateIdentity)
-│   │   ├── services/ (api.js, authService.js, blockchainService.js)
+│   │   ├── services/ (api.js, authService.js, blockchainService.js, walletService.js)
 │   │   ├── pages/ (Dashboard, Landing, Login, Register, NotFound)
 │   │   ├── context/AuthContext.jsx
 │   │   ├── styles/{global,landing}.css
@@ -50,11 +51,12 @@ aegischain/
 │   ├── index.html, vite.config.js, package.json
 ├── server/
 │   ├── config/{env,db}.js
-│   ├── controllers/authController.js
+│   ├── controllers/{authController,walletController}.js
 │   ├── middleware/{auth,errorHandler,rateLimiter}.js
-│   ├── models/User.js
-│   ├── routes/{authRoutes,healthRoutes}.js
-│   ├── server.js, .env.example, package.json
+│   ├── models/{User,WalletChallenge}.js
+│   ├── routes/{authRoutes,healthRoutes,walletRoutes}.js
+│   ├── tests/walletLinking.test.js
+│   ├── app.js, server.js, .env.example, package.json
 └── README.md
 ```
 
@@ -130,8 +132,10 @@ Open http://localhost:5173.
 |---|---|---|---|
 | POST | `/api/auth/register` | no | Create an identity |
 | POST | `/api/auth/login` | no | Verify credentials, return JWT |
-| GET | `/api/auth/me` | Bearer | Verify JWT, return safe profile |
+| GET | `/api/auth/me` | Bearer | Verify JWT, return safe profile (including linked wallet) |
 | GET | `/api/health` | no | API + database health |
+| POST | `/api/wallet/challenge` | Bearer | Request single-use EIP-191 signing challenge |
+| POST | `/api/wallet/verify` | Bearer | Verify signature, consume challenge, link wallet |
 
 Errors always look like `{ "error": { "code": "...", "message": "...", "fields": { } } }`.
 
@@ -347,7 +351,29 @@ After registering, click **Load My Identity** (or equivalent) to see your stored
 
 ---
 
-## 20. Testing (Hardhat)
+## 20. Testing
+
+### Backend Security Test Suite (Node.js test runner)
+
+Automated integration tests for authentication and Phase 3 wallet linking:
+
+```bash
+cd server
+npm test
+```
+
+All 6 scenarios passed (`node --test tests/*.test.js`, **6 passing — 6.5 s**):
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Unauthenticated requests to `/api/wallet/*` endpoints are rejected (`401 MISSING_TOKEN`) | ✅ Pass |
+| 2 | Invalid Ethereum address in challenge request is rejected (`400 VALIDATION_ERROR`) | ✅ Pass |
+| 3 | Invalid signature rejected without consuming challenge; valid EIP-191 signature succeeds with checksummed storage and updates `/api/auth/me` | ✅ Pass |
+| 4 | Concurrent replay attack rejected; second-wallet linking on same account rejected (`409 ACCOUNT_ALREADY_LINKED`) | ✅ Pass |
+| 5 | Expired challenge is rejected (`400 CHALLENGE_EXPIRED`) | ✅ Pass |
+| 6 | Cross-user challenge verification rejected (`404`); duplicate wallet linking rejected (`409 WALLET_ALREADY_LINKED` + DB unique index `11000`) | ✅ Pass |
+
+### Smart Contract Test Suite (Hardhat)
 
 The Hardhat project lives at `aegischain-blockchain/` (a sibling of the web app directory).
 
@@ -356,8 +382,6 @@ cd aegischain-blockchain
 npm install
 npx hardhat test
 ```
-
-### Test scenarios and actual results
 
 All 15 tests passed in a single run (`npx hardhat test`, **15 passing — 817 ms**):
 
@@ -378,7 +402,46 @@ All 15 tests passed in a single run (`npx hardhat test`, **15 passing — 817 ms
 
 ---
 
-## 21. Security considerations
+## 21. Phase 3 — Cryptographic Wallet Linking & Identity Verification Engine
+
+### Cryptographic Wallet Linking Flow (Off-Chain, No Gas)
+
+AegisChain enables linking an authenticated user's digital identity (`did:aegischain:<UUID>`) to an Ethereum wallet:
+
+1. **Challenge Request**: The authenticated frontend calls `POST /api/wallet/challenge` with `walletAddress`.
+2. **Challenge Construction**: The server verifies that neither the account nor the wallet is already linked, generates a 256-bit cryptographically secure nonce, sets a 5-minute TTL (`expiresAt`), and creates a structured EIP-191 message binding:
+   - Application domain
+   - User's AegisChain DID
+   - Checksummed wallet address
+   - Unique nonce
+   - Issued timestamp
+   - Expiry timestamp
+3. **Off-Chain Signing**: MetaMask prompts the user to sign the message (`personal_sign` / EIP-191). This requires **no gas** and sends no transaction to the blockchain.
+4. **Signature Verification & Atomic Consumption**:
+   - The frontend sends the challenge ID and signature to `POST /api/wallet/verify`.
+   - The server verifies the signature using `ethers.verifyMessage` **before** consuming the challenge.
+   - The challenge is consumed atomically (`usedAt: new Date()`) using a conditional MongoDB update to prevent concurrent replay.
+   - The checksummed address is stored on `User.walletAddress`, backed by a database-level partial unique index.
+
+### Identity Verification Engine
+
+The client-side Verification Engine bridges off-chain identity with on-chain commitments:
+
+1. Retrieves the user's AegisChain DID (`did:aegischain:...`).
+2. Calculates the expected commitment hash using `hashOpaqueIdToCommitment(did)`.
+3. Queries the on-chain IdentityRegistry V2 contract (`0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874`) via `inspectAddressIdentity(linkedWallet)`.
+4. Checks that the identity is registered and not revoked.
+5. Performs normalized comparison (`String.trim().toLowerCase()`) between the expected DID commitment and the on-chain stored commitment.
+6. Returns an unambiguous status:
+   - `VERIFIED`: Linked wallet's on-chain commitment matches user's DID.
+   - `COMMITMENT_MISMATCH`: Wallet has an active commitment, but it does not match the current DID.
+   - `NOT_REGISTERED`: Linked wallet has not registered a commitment on-chain yet.
+   - `REVOKED`: Identity was permanently revoked on-chain.
+   - `WALLET_NOT_LINKED`: No wallet linked to the AegisChain account.
+
+---
+
+## 22. Security considerations
 
 - **No PII or passwords on-chain**: The blockchain stores only opaque `bytes32` hashes. Names, emails, and passwords never leave the backend.
 - **No private keys in the app**: All signing is done by MetaMask in the user's browser. The frontend has no access to private keys or seed phrases.

@@ -252,3 +252,111 @@ export async function submitRevokeIdentity(account) {
   const contract = await getSignerContract();
   return contract.revokeIdentity(ethers.getAddress(account));
 }
+
+// ── Off-chain challenge signing & Identity Verification Engine ────────────────
+
+/**
+ * Signs an EIP-191 challenge message using the currently connected MetaMask account.
+ * No gas or on-chain transaction is required.
+ */
+export async function signChallengeMessage(message) {
+  if (typeof message !== 'string' || !message) {
+    throw new Error('Challenge message is required for signing.');
+  }
+  const provider = getBrowserProvider();
+  const signer = await provider.getSigner();
+  const address = ethers.getAddress(await signer.getAddress());
+  const signature = await signer.signMessage(message);
+  return { address, signature };
+}
+
+/**
+ * Phase 3 Identity Verification Engine:
+ * Compares the expected commitment derived from the authenticated user's DID
+ * against the on-chain IdentityRegistry V2 record for their linked wallet.
+ */
+export async function verifyLinkedIdentityOnChain({ identityId, walletAddress }) {
+  if (!identityId) {
+    return {
+      status: 'MISSING_DID',
+      verified: false,
+      expectedCommitment: null,
+      onChain: null,
+      message: 'No AegisChain DID found for this account.',
+    };
+  }
+
+  if (!walletAddress || !ethers.isAddress(walletAddress)) {
+    return {
+      status: 'WALLET_NOT_LINKED',
+      verified: false,
+      expectedCommitment: hashOpaqueIdToCommitment(identityId),
+      onChain: null,
+      message: 'Link an Ethereum wallet to your AegisChain account to verify your on-chain identity.',
+    };
+  }
+
+  const normalizedWallet = ethers.getAddress(walletAddress);
+  const expectedCommitment = hashOpaqueIdToCommitment(identityId);
+  const onChain = await inspectAddressIdentity(normalizedWallet);
+
+  if (!onChain.registered) {
+    return {
+      status: 'NOT_REGISTERED',
+      verified: false,
+      expectedCommitment,
+      onChain,
+      message: 'Linked wallet has no identity commitment registered on IdentityRegistry V2.',
+    };
+  }
+
+  if (onChain.revoked) {
+    return {
+      status: 'REVOKED',
+      verified: false,
+      expectedCommitment,
+      onChain,
+      message: 'Linked wallet identity has been permanently revoked on-chain.',
+    };
+  }
+
+  const normalizedExpected = String(expectedCommitment ?? '').trim().toLowerCase();
+  const normalizedActual = String(onChain.commitment ?? '').trim().toLowerCase();
+  const commitmentMatches =
+    normalizedExpected.length === 66 &&
+    normalizedActual.length === 66 &&
+    normalizedActual === normalizedExpected;
+
+  // Temporary diagnostic logs for debugging COMMITMENT_MISMATCH
+  console.debug('[IdentityVerificationEngine]', {
+    contractAddress: IDENTITY_REGISTRY_ADDRESS,
+    linkedWallet: normalizedWallet,
+    registered: onChain.registered,
+    revoked: onChain.revoked,
+    expectedCommitment,
+    actualCommitment: onChain.commitment,
+    expectedLength: String(expectedCommitment ?? '').length,
+    actualLength: String(onChain.commitment ?? '').length,
+    normalizedExpected,
+    normalizedActual,
+    commitmentMatches,
+  });
+
+  if (!commitmentMatches) {
+    return {
+      status: 'COMMITMENT_MISMATCH',
+      verified: false,
+      expectedCommitment,
+      onChain,
+      message: 'On-chain commitment for the linked wallet does not match your AegisChain DID.',
+    };
+  }
+
+  return {
+    status: 'VERIFIED',
+    verified: true,
+    expectedCommitment,
+    onChain,
+    message: 'On-chain identity verified: linked wallet commitment matches your AegisChain DID.',
+  };
+}

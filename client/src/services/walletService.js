@@ -1,0 +1,8 @@
+import { request } from './api.js';
+
+export const walletService = {
+  requestChallenge: (walletAddress) =>
+    request('/wallet/challenge', { method: 'POST', body: { walletAddress }, auth: true }),
+  verifyChallenge: ({ challengeId, signature }) =>
+    request('/wallet/verify', { method: 'POST', body: { challengeId, signature }, auth: true }),
+};

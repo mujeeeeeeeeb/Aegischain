@@ -23,6 +23,14 @@ export function errorHandler(err, req, res, next) {
     return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Request body is not valid JSON.' } });
   }
   if (err.code === 11000) {
+    if (err.keyPattern?.walletAddress) {
+      return res.status(409).json({
+        error: {
+          code: 'WALLET_ALREADY_LINKED',
+          message: 'This Ethereum wallet is already linked to another AegisChain account.',
+        },
+      });
+    }
     // Unique index hit (e.g. two simultaneous registrations with the same email)
     return res.status(409).json({ error: { code: 'EMAIL_EXISTS', message: 'An identity with this email already exists.' } });
   }
