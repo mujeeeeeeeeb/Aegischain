@@ -1,461 +1,206 @@
 # AegisChain
 
-Secure digital identity creation and authentication, styled as a Neo-Brutalist SaaS product.
+Secure digital identity, role-based access control (RBAC), on-chain commitment verification, and encrypted IPFS document storage, styled as a Neo-Brutalist SaaS product.
 
-AegisChain registers users, gives each a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with bcrypt + JWT, exposes a protected identity dashboard, enables cryptographic wallet linking via single-use EIP-191 challenges, and integrates with the on-chain **IdentityRegistry** smart contract on Ethereum Sepolia for verifiable public identity commitments — including registration, updating, verification, revocation, and automated on-chain DID verification.
+AegisChain registers users with a project-specific identifier (`did:aegischain:<UUID>`), authenticates them with `bcrypt` + HS256 JWT, enforces RBAC (`user`, `verifier`, `admin`), links Ethereum wallets via single-use EIP-191 challenges, anchors randomized salted `bytes32` commitments on Ethereum Sepolia (`IdentityRegistry` V2), and stores AES-256-GCM encrypted identity documents on IPFS via Pinata Files API v3.
 
-> **Note on identity & blockchain**: User authentication (bcrypt + JWT + MongoDB) is kept separate from public on-chain identity commitments. The smart contract (`IdentityRegistry`) anchors public `bytes32` commitments on Ethereum Sepolia via browser wallets (MetaMask) without ever storing personal identifiable information (PII) or passwords on-chain.
+> **Security boundary**: Personal identifiable information (name, email, password hashes, commitment salts, wrapped DEKs, and plaintext documents) never leaves the off-chain backend/MongoDB boundary. Only opaque, salted `bytes32` commitment hashes are written to Ethereum Sepolia, and only AES-256-GCM ciphertext is uploaded to Pinata IPFS.
 
-## 1. Objectives implemented
+---
 
-1. **Secure digital identity creation and management**: registration, unique `did:aegischain:<UUID>`, MongoDB persistence with timestamps.
-2. **Secure authentication and identity verification**: bcrypt hashing, JWT, auth middleware, protected routes, rate limiting, Helmet headers, login/logout, current-user verification.
+## 1. Implemented Capabilities
 
-3. **On-chain public identity registry**: connects via MetaMask and `ethers.js` to the **IdentityRegistry v2** smart contract on Ethereum Sepolia (`0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` — see §18), enabling registration of public `bytes32` identity commitments, **updating** existing commitments, read-only identity verification/lookup, and owner-only revocation.  
-   The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed and unchanged on Sepolia.
-4. **Cryptographic wallet linking & Identity Verification Engine**: links an authenticated user's AegisChain account (DID) to their Ethereum wallet via a single-use EIP-191 challenge verified server-side with `ethers.js`, and verifies that the linked wallet's on-chain commitment matches the user's DID.
+1. **Digital Identity & Authentication**:
+   - User registration with unique `did:aegischain:<UUID>`, `bcrypt` (12 rounds) password hashing, and short-lived HS256 JWT sessions (`sessionStorage` + `/api/auth/me` verification).
+2. **Role-Based Access Control (RBAC)**:
+   - Roles: `user`, `verifier`, `admin`.
+   - Public registration strictly assigns `user`.
+   - Admin dashboard (`UserManagementTable.jsx`) for listing users and updating roles with self-demotion and last-admin protection (`PATCH /api/admin/users/:id/role`).
+   - CLI scripts for admin provisioning (`npm run seed:admin`) and password recovery (`npm run reset:admin`).
+3. **Cryptographic Wallet Linking & Randomized Commitment Rotation**:
+   - Single-use, 5-minute TTL EIP-191 challenges (`POST /api/wallet/challenge`, `POST /api/wallet/verify`) with atomic consumption and a partial unique index on `User.walletAddress`.
+   - Randomized 32-byte salt generation (`GET/PUT /api/wallet/commitment-salt`, `select: false` in MongoDB) for rotating `bytes32` commitments (`keccak256(abi.encode(identityId, salt))`) while preserving the user's DID and original on-chain registration timestamp.
+4. **On-Chain IdentityRegistry V2 (Ethereum Sepolia)**:
+   - Deployed at `0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` (verified exact match on Sourcify v2; legacy v1 at `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68` unchanged).
+   - Supports `registerIdentity(bytes32)`, `updateIdentity(bytes32)`, read-only `verifyIdentity(address)` / `getIdentity(address)` (including `0xaba47339` `NotRegistered` and stripped-revert RPC handling), and owner-only permanent `revokeIdentity(address)`.
+   - Identity Verification Engine (`blockchainService.js` + `IdentityDirectory.jsx`) compares linked wallets' on-chain commitments against server-computed expected commitments (`VERIFIED`, `COMMITMENT_MISMATCH`, `NOT_REGISTERED`, `REVOKED`, `WALLET_NOT_LINKED`).
+5. **Encrypted Document Vault (IPFS + Pinata Files API v3)**:
+   - Upload (`POST /api/documents/upload`) with Multer memory storage (`5 MB` max, `files: 1`, `fields: 5`), MIME + magic-byte signature validation (`PDF`, `PNG`, `JPEG`, `WEBP`), and per-user upload rate limiting (`15 / 15 min`).
+   - Envelope encryption (`encryptionService.js`): unique 32-byte DEK and 12-byte IV per document using `aes-256-gcm`, AAD context binding (`identityId`, `ownerId`, `envelopeVersion`), versioned master keyring (`v1`/`v2` + previous keys + legacy v1 backward compatibility), and pre-encryption SHA-256 integrity hash.
+   - Pinata Files API v3 (`pinataService.js`): uploads ciphertext only with opaque UUID filenames (`aegis-<uuid>.enc`), persists `pinataFileId` (`select: false` in MongoDB), retrieves ciphertext via HTTPS Pinata gateway (`redirect: 'error'`), and unpins directly by `pinataFileId` (with CID lookup fallback deleting all matching file records for legacy documents).
+   - Integrity verification (`GET /api/documents/:id/verify`) persists `verificationStatus` (`verified` / `rejected`) in MongoDB without altering status on Pinata network/gateway errors, and updates `DocumentVault.jsx` / `IdentityDirectory.jsx` immediately.
+   - Secure streaming download (`GET /api/documents/:id/download` with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) and owner/admin-only deletion (`DELETE /api/documents/:id`; Verifiers blocked with `403`) that preserves MongoDB metadata if Pinata unpinning fails or returns `404`.
 
-Authentication (who are you?) is kept separate from public commitments. No passwords, private keys, or PII are ever stored on-chain.
+---
 
 ## 2. Architecture
 
 ```
-Browser (React + Vite)  --/api (Vite proxy in dev)-->  Express API  -->  MongoDB
-  AuthContext + api.js                                  routes -> middleware -> controllers -> models
+Browser (React 18 + Vite)  --/api (Vite proxy in dev)-->  Express API  -->  MongoDB Atlas (TLS + Replica Set)
+  AuthContext + api.js                                    Helmet, CORS,     User, WalletChallenge,
+  Dashboard, DocumentVault,                               RateLimiters,     IdentityDocument (select:false secrets)
+  IdentityDirectory, UserManagementTable                  requireAuth/Role
+                                                            |
+                                                            +--> Pinata Files API v3 & Gateway (AES-256-GCM ciphertext only)
 
-Browser (React + Vite)  -->  MetaMask (window.ethereum)  -->  ethers.js  -->  IdentityRegistry v2 (Sepolia)
-  BlockchainRegistry.jsx      blockchainService.js            IdentityRegistry.abi.json
+Browser (React 18 + Vite)  -->  MetaMask (window.ethereum)  -->  ethers.js v6  -->  IdentityRegistry V2 (Sepolia)
+  BlockchainRegistry.jsx        blockchainService.js            IdentityRegistry.abi.json
 ```
 
-- The frontend keeps the JWT in `sessionStorage` and sends `Authorization: Bearer <token>`. All token handling is in `client/src/services/api.js` and `context/AuthContext.jsx`.
-- Every login and page reload is verified against `GET /api/auth/me`; the server is the source of truth.
-- `JWT_SECRET` exists only in `server/.env`. The client has no environment variables.
+---
 
-## 3. Technology stack
+## 3. Technology Stack
 
-React 18, Vite, React Router 6, plain CSS (design tokens), ethers.js v6 / Node.js, Express 4, MongoDB, Mongoose, bcryptjs, jsonwebtoken, dotenv, helmet, express-rate-limit, cors. Smart contract: Solidity 0.8.x on Ethereum Sepolia (Hardhat for local compile + test).
+- **Frontend**: React 18, Vite 5, React Router 6, `ethers.js` v6, plain CSS (Neo-Brutalist design tokens).
+- **Backend**: Node.js 22+, Express 4, Mongoose 8, MongoDB Atlas, `bcryptjs`, `jsonwebtoken`, `multer`, `helmet`, `express-rate-limit`, `cors`, `dotenv`.
+- **Storage & Encryption**: Pinata IPFS (Files API v3), Node.js `node:crypto` (`AES-256-GCM` + `SHA-256`).
+- **Smart Contract**: Solidity `0.8.24` on Ethereum Sepolia.
 
-## 4. Folder structure
+---
+
+## 4. Folder Structure
 
 ```
 aegischain/
 ├── client/
 │   ├── src/
-│   │   ├── components/ (Alert, Button, BlockchainRegistry, Logo, etc.)
-│   │   ├── contracts/IdentityRegistry.abi.json   ← v2 ABI (includes updateIdentity)
-│   │   ├── services/ (api.js, authService.js, blockchainService.js, walletService.js)
-│   │   ├── pages/ (Dashboard, Landing, Login, Register, NotFound)
+│   │   ├── components/
+│   │   │   ├── Alert.jsx, Button.jsx, CopyButton.jsx, Footer.jsx, Icons.jsx
+│   │   │   ├── Logo.jsx, Navbar.jsx, PasswordField.jsx, ProtectedRoute.jsx
+│   │   │   ├── RoleBadge.jsx, TextField.jsx, UserManagementTable.jsx
+│   │   │   ├── BlockchainRegistry.jsx, DocumentVault.jsx, IdentityDirectory.jsx
+│   │   │   └── landing/
+│   │   ├── contracts/IdentityRegistry.abi.json
 │   │   ├── context/AuthContext.jsx
-│   │   ├── styles/{global,landing}.css
-│   │   ├── App.jsx, main.jsx, config.js
-│   ├── index.html, vite.config.js, package.json
+│   │   ├── pages/ (Dashboard, Landing, Login, Register, NotFound)
+│   │   ├── services/ (api.js, authService.js, adminService.js, walletService.js, documentService.js, blockchainService.js)
+│   │   ├── styles/ (global.css, landing.css)
+│   │   ├── App.jsx, config.js, main.jsx
+│   ├── tests/
+│   │   ├── apiTimeouts.test.js, blockchainService.test.js
+│   │   ├── documentVault.test.js, identityRevocation.test.js
+│   │   └── loader.mjs, register.mjs
+│   ├── index.html, package.json, vite.config.js
 ├── server/
-│   ├── config/{env,db}.js
-│   ├── controllers/{authController,walletController}.js
-│   ├── middleware/{auth,errorHandler,rateLimiter}.js
-│   ├── models/{User,WalletChallenge}.js
-│   ├── routes/{authRoutes,healthRoutes,walletRoutes}.js
-│   ├── tests/walletLinking.test.js
+│   ├── config/ (db.js, env.js)
+│   ├── controllers/ (authController.js, adminController.js, walletController.js, documentController.js)
+│   ├── middleware/ (auth.js, errorHandler.js, rateLimiter.js)
+│   ├── models/ (User.js, WalletChallenge.js, IdentityDocument.js)
+│   ├── routes/ (authRoutes.js, adminRoutes.js, walletRoutes.js, documentRoutes.js, healthRoutes.js)
+│   ├── scripts/ (migrateUserRoles.js, seedAdmin.js, resetAdminPassword.js)
+│   ├── services/ (encryptionService.js, pinataService.js)
+│   ├── tests/
+│   │   ├── commitmentRotation.test.js, dbConfig.test.js, documentStorage.test.js
+│   │   ├── encryptionService.test.js, identityDocument.test.js, pinataService.test.js
+│   │   ├── rbacStep1.test.js, rbacStep2.test.js, resetAdminPassword.test.js
+│   │   └── seedAdmin.test.js, walletLinking.test.js
 │   ├── app.js, server.js, .env.example, package.json
 └── README.md
 ```
 
-## 5. Prerequisites
+---
 
-- Node.js 18+ (`node -v`)
-- MongoDB Community Server running locally (or a MongoDB Atlas URI)
+## 5. Installation & Environment Configuration
 
-## 6. Installation (Windows PowerShell)
+### Prerequisites
+- Node.js 20+ (tested on Node 22)
+- MongoDB Atlas (or local MongoDB for development)
+- Pinata account + API JWT (`Files WRITE`, Admin OFF) and Dedicated Gateway URL
+- MetaMask browser extension configured for Ethereum Sepolia (`Chain ID 11155111`)
 
-```powershell
-cd aegischain\server
-npm install
-
-cd ..\client
-npm install
+### Install Dependencies
+```bash
+cd server && npm install
+cd ../client && npm install
 ```
 
-## 7. MongoDB setup
-
-Install MongoDB Community Server (the installer can register it as a Windows service, so it starts automatically). Check it is running:
-
-```powershell
-Get-Service MongoDB
-# If stopped:
-net start MongoDB
-```
-
-The default connection string is `mongodb://127.0.0.1:27017/aegischain`. The database and `users` collection are created automatically on first registration.
-
-## 8. Environment configuration
-
-```powershell
-cd aegischain\server
-Copy-Item .env.example .env
-
-# Generate a strong secret and paste it into JWT_SECRET in .env
-node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
-```
+### Configure `server/.env`
+Copy `server/.env.example` to `server/.env` (never commit `.env`):
 
 ```env
 PORT=5050
 MONGODB_URI=mongodb://127.0.0.1:27017/aegischain
-JWT_SECRET=<paste the generated secret>
+JWT_SECRET=<96-char-hex-secret>
 JWT_EXPIRES_IN=1h
+CLIENT_ORIGIN=http://localhost:5173
+ALLOW_MEMORY_DB=false
+
+# Phase 4: Pinata IPFS & Document Encryption (server-only)
+PINATA_JWT=<your-pinata-v3-jwt>
+PINATA_GATEWAY_URL=https://<your-gateway>.mypinata.cloud
+DOCUMENT_ENCRYPTION_KEY=<64-char-hex-32-byte-key>
+# Optional key rotation settings:
+# DOCUMENT_ENCRYPTION_KEY_VERSION=v1
+# DOCUMENT_ENCRYPTION_KEY_PREVIOUS=v1:<old-hex-key>
 ```
 
-The server refuses to start if `JWT_SECRET` is missing or shorter than 32 characters. `.env` is git-ignored. (Port `5050` is used by default to prevent conflicts with macOS AirPlay Receiver on port `5000`).
+Generate strong secrets:
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"  # JWT_SECRET
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"  # DOCUMENT_ENCRYPTION_KEY
+```
 
-## 9. Start the backend
+---
 
-```powershell
-cd aegischain\server
+## 6. Running the Application
+
+```bash
+# Terminal 1 — Backend API (http://localhost:5050)
+cd server
+npm run dev
+
+# Terminal 2 — Frontend Vite Dev Server (http://localhost:5173)
+cd client
 npm run dev
 ```
 
-Expect `MongoDB connected` (or in-memory MongoDB fallback) and `AegisChain API listening on http://localhost:5050`.
-
-## 10. Start the frontend
-
-In a second PowerShell window:
-
-```powershell
-cd aegischain\client
-npm run dev
+Verify backend health:
+```bash
+curl http://localhost:5050/api/health
 ```
 
-Open http://localhost:5173.
-
-## 11. API endpoints
-
-| Method | Path | Auth | Purpose |
-|---|---|---|---|
-| POST | `/api/auth/register` | no | Create an identity |
-| POST | `/api/auth/login` | no | Verify credentials, return JWT |
-| GET | `/api/auth/me` | Bearer | Verify JWT, return safe profile (including linked wallet) |
-| GET | `/api/health` | no | API + database health |
-| POST | `/api/wallet/challenge` | Bearer | Request single-use EIP-191 signing challenge |
-| POST | `/api/wallet/verify` | Bearer | Verify signature, consume challenge, link wallet |
-
-Errors always look like `{ "error": { "code": "...", "message": "...", "fields": { } } }`.
-
-## 12. Registration testing
-
-In the browser: **Create Identity** → fill the form (password 12–128 characters) → you should see **IDENTITY CREATED** and your `did:aegischain:...` ID.
-
-Or from PowerShell:
-
-```powershell
-$body = @{ name = "Example User"; email = "user@example.com"; password = "SecurePassword123!" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://localhost:5050/api/auth/register -ContentType "application/json" -Body $body
-```
-
-Registering the same email again returns HTTP 409.
-
-## 13. Login testing
-
-```powershell
-$body = @{ email = "user@example.com"; password = "SecurePassword123!" } | ConvertTo-Json
-$login = Invoke-RestMethod -Method Post -Uri http://localhost:5050/api/auth/login -ContentType "application/json" -Body $body
-$login.token
-```
-
-A wrong password and an unknown email both return the same `401 Invalid email or password.`
-
-## 14. Protected-route testing
-
-```powershell
-# With the token: 200 and your profile
-Invoke-RestMethod -Uri http://localhost:5050/api/auth/me -Headers @{ Authorization = "Bearer $($login.token)" }
-
-# Without a token: 401 MISSING_TOKEN
-Invoke-RestMethod -Uri http://localhost:5050/api/auth/me
-```
-
-In the browser, opening `/dashboard` while logged out redirects to `/login`. To check expiry quickly, set `JWT_EXPIRES_IN=20s`, restart the API, log in and wait.
-
-Inspect stored data (no `passwordHash` should ever appear in API responses; in the database it is a `$2a$12$...` bcrypt hash):
-
-```powershell
-mongosh aegischain --eval "db.users.find({}, {passwordHash: 1, identityId: 1, email: 1})"
-```
-
-## 15. Security design
-
-- **bcrypt (cost 12)**: passwords are salted and hashed; plaintext is never stored or logged. Passwords are capped at 128 characters.
-- **JWT (HS256, 1h default)**: payload holds `sub` (MongoDB `_id`) and `identityId` only. A JWT is *signed, not encrypted*; anyone holding it can read its payload.
-- **Middleware**: verifies signature/expiry (algorithm pinned to HS256), reads the user id from `sub`, confirms the user still exists, rejects with 401 otherwise. The client never supplies a user id.
-- **Generic login errors** and a dummy-hash comparison for unknown emails reduce account enumeration (via message and timing).
-- **Input handling**: all inputs must be strings (blocks NoSQL operator injection), emails normalized, body size limited to 10 kB.
-- **Rate limiting**: 30 requests / 15 min / IP on register and login.
-- **Helmet** security headers; `x-powered-by` disabled; CORS limited to `CLIENT_ORIGIN`.
-- **Errors**: stack traces and database internals stay in server logs.
-- **Secrets**: only in `server/.env`, never in the client bundle.
-
-## 16. Current limitations
-
-- Logout only clears the token on the device. There is no token revocation list, so a copied token stays valid until it expires.
-- Tokens live in `sessionStorage`, which any XSS could read. A production app would use httpOnly cookies plus CSRF protection and refresh tokens.
-- No email verification, password reset, MFA or account lockout.
-- Rate limiting is per IP and in-memory (resets on restart, not shared between instances). Behind a proxy, configure `trust proxy`.
-- Footer "Documentation" link points to a placeholder in `client/src/config.js`; set your repository URL.
-
-## 17. Blockchain Integration (IdentityRegistry on Ethereum Sepolia)
-
-AegisChain integrates with the **IdentityRegistry v2** smart contract on Ethereum Sepolia testnet (see §18 for deployment instructions and address):
-
-- **Contract Address (v2)**: `0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874` (deployed on Ethereum Sepolia)
-- **Contract Address (v1 — historical, unchanged)**: `0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`
-- **Network**: Ethereum Sepolia (Chain ID: `11155111`, Hex: `0xaa36a7`)
-- **Web3 Library**: `ethers.js` v6 connecting through browser wallet extensions (MetaMask) via `window.ethereum`
-
-### Capabilities & Usage:
-
-1. **Connect Wallet**: Click "Connect Wallet" on `/dashboard` to authorize MetaMask. The interface displays the connected wallet address and verified network.
-2. **Network Validation**: If the wallet is on any network other than Sepolia, the app prompts and provides a one-click "Switch to Sepolia" action.
-3. **Register Identity Commitment (`bytes32`)**:
-   - Submits a commitment hash via `registerIdentity(bytes32 commitment)`.
-   - You can manually enter any `bytes32` hash, or click **"Hash AegisChain ID"** to generate a deterministic keccak256 hash of your opaque `did:aegischain:<UUID>`.
-   - *Requires SepoliaETH* for transaction gas fees.
-4. **Update Identity Commitment (`bytes32`)** *(new in v2)*:
-   - Submits a new commitment hash via `updateIdentity(bytes32 newCommitment)`.
-   - Only the wallet that originally registered the identity can update it.
-   - Only available when your identity is registered and active (not revoked).
-   - *Requires SepoliaETH* for transaction gas fees.
-5. **Verify & Inspect Address (Read-only)**:
-   - Calls `verifyIdentity(address)` and `getIdentity(address)`.
-   - Displays whether the address is verified active, revoked, or not registered, along with the commitment hash and registration timestamp.
-   - *Free / No gas required*.
-6. **Revoke Identity (Owner-Only)**:
-   - When connected as the contract owner (`owner()`), an administrative revocation panel is revealed to permanently revoke an identity via `revokeIdentity(address)`.
-   - *Requires SepoliaETH*.
-
-### Security & Privacy Rules:
-- **No Private Keys in App**: The frontend never requires, accesses, or stores private keys or seed phrases. All transaction signing occurs exclusively in the user's browser wallet (MetaMask).
-- **No PII on Blockchain**: Personal details (name, email, password hashes) are never written to the blockchain — only opaque, irreversible `bytes32` commitment hashes.
+### Admin CLI Utilities (`server/`)
+- Provision initial admin: `npm run seed:admin`
+- Reset admin password: `npm run reset:admin`
+- Migrate legacy users without roles: `npm run migrate:roles`
 
 ---
 
-## 18. Smart Contract v2 — Changes & Deployment
+## 7. Testing & Build Verification
 
-### New functionality in v2
-
-#### `updateIdentity(bytes32 newCommitment)`
-
-```solidity
-function updateIdentity(bytes32 newCommitment) external
-```
-
-- **Caller restriction**: Only the wallet that registered the identity (`msg.sender`) can update it.
-- **Revocation check**: Revoked identities cannot be updated. Revocation is permanent.
-- **Existence check**: Reverts with `IdentityNotFound` if the wallet has never registered.
-- **Zero-value check**: Reverts with `InvalidCommitment` if `newCommitment == bytes32(0)`.
-- **Timestamp preservation**: The original `registeredAt` field is kept unchanged — only the stored commitment is replaced.
-- **Multi-update**: An active registered wallet can call `updateIdentity` as many times as needed.
-
-#### `IdentityUpdated` event
-
-```solidity
-event IdentityUpdated(address indexed account, bytes32 newCommitment, uint256 timestamp);
-```
-
-Emitted on every successful `updateIdentity` call. Historical update events remain permanently accessible on-chain even after further updates.
-
-#### v1 contract — unchanged
-
-The original v1 contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) remains deployed as-is. No changes have been made to it, and all v1 transactions remain queryable on Etherscan/Sepolia.
-
----
-
-### Deploy the v2 contract (Remix + MetaMask — manual step)
-
-> You must do this manually. The app will not function for blockchain calls until you deploy and fill in the address.
-
-1. Open **https://remix.ethereum.org**.
-2. Create a new file `contracts/IdentityRegistry.sol` and paste the full v2 Solidity source from:  
-   `aegischain-blockchain/contracts/IdentityRegistry.sol`
-3. In the **Solidity Compiler** tab: select compiler version **`0.8.24`**, enable optimization (200 runs), click **Compile IdentityRegistry.sol**.
-4. In the **Deploy & Run Transactions** tab: set Environment to **Injected Provider - MetaMask**.
-5. MetaMask will open — confirm it shows **Sepolia** (Chain ID 11155111). Switch if needed.
-6. Click **Deploy** and confirm the transaction in MetaMask. Wait for the transaction to be mined.
-7. After deployment, copy the contract address shown under "Deployed Contracts" in Remix.
-
-### Configure the frontend after deployment
-
-8. Open `client/src/services/blockchainService.js`.
-9. Replace the `PENDING_DEPLOYMENT` placeholder with your new contract address:
-   ```js
-   // Before:
-   const IDENTITY_REGISTRY_ADDRESS_V2 = 'PENDING_DEPLOYMENT';
-   // After:
-   const IDENTITY_REGISTRY_ADDRESS_V2 = '0xYourNewAddressHere';
-   ```
-10. Rebuild the client to verify there are no errors:
-    ```bash
-    cd client
-    npm run build
-    ```
-11. The ABI file (`client/src/contracts/IdentityRegistry.abi.json`) is already up to date — no changes needed.
-12. Commit and push:
-    ```bash
-    git add client/src/services/blockchainService.js
-    git commit -m "chore: set IdentityRegistry v2 deployed address on Sepolia"
-    git push origin main
-    ```
-
----
-
-## 19. Frontend Usage (Blockchain Dashboard)
-
-All blockchain actions are accessible from `/dashboard` after logging in.
-
-### Connect MetaMask
-
-1. Click **Connect Wallet** in the Blockchain Registry panel.
-2. MetaMask will request account access — approve it.
-3. The panel shows your wallet address and the detected network.
-4. If you are not on Sepolia, click **Switch to Sepolia** and approve in MetaMask.
-
-### Register an identity commitment
-
-1. In the **Register Identity** panel, enter a `bytes32` hex value (e.g. `0xabc...`) **or** click **Hash AegisChain ID** to auto-generate one from your `did:aegischain:...` ID.
-2. Click **Register Identity**.
-3. MetaMask opens — review and confirm the transaction.
-4. Wait for the confirmation message. The transaction requires SepoliaETH for gas.
-
-### Update your identity commitment *(new in v2)*
-
-> This panel is only visible when your wallet is registered and active (not revoked).
-
-1. In the **Update Identity Commitment** panel, your current commitment is shown.
-2. Enter a new `bytes32` hex value or click **Hash AegisChain ID** to regenerate from your AegisChain ID.
-3. Click **Update Identity Commitment**.
-4. MetaMask opens — review and confirm the transaction.
-5. The panel refreshes with the new commitment after the transaction is confirmed. The original registration timestamp is preserved.
-
-### Verify an address (read-only, free)
-
-1. In the **Verify / Inspect** panel, enter any Ethereum address.
-2. Click **Verify Address** or **Get Identity Details**.
-3. Results show immediately — no MetaMask prompt, no gas required.
-
-### View your own details (read-only, free)
-
-After registering, click **Load My Identity** (or equivalent) to see your stored commitment hash and original registration timestamp.
-
-### Revoke an identity (contract owner only)
-
-1. If your connected wallet is the contract owner, the **Revoke Identity** panel is visible.
-2. Enter the address to revoke and click **Revoke**.
-3. Confirm in MetaMask. Revocation is permanent — it cannot be undone, and the wallet cannot register or update afterwards.
-
----
-
-## 20. Testing
-
-### Backend Security Test Suite (Node.js test runner)
-
-Automated integration tests for authentication and Phase 3 wallet linking:
-
+### Backend Test Suite (`88/88` passing)
 ```bash
 cd server
 npm test
 ```
+Covers: `commitmentRotation.test.js` (3), `dbConfig.test.js` (4), `documentStorage.test.js` (15), `encryptionService.test.js` (10), `identityDocument.test.js` (8), `pinataService.test.js` (12), `rbacStep1.test.js` (6), `rbacStep2.test.js` (11), `resetAdminPassword.test.js` (5), `seedAdmin.test.js` (8), `walletLinking.test.js` (6).
 
-All 6 scenarios passed (`node --test tests/*.test.js`, **6 passing — 6.5 s**):
-
-| # | Scenario | Result |
-|---|---|---|
-| 1 | Unauthenticated requests to `/api/wallet/*` endpoints are rejected (`401 MISSING_TOKEN`) | ✅ Pass |
-| 2 | Invalid Ethereum address in challenge request is rejected (`400 VALIDATION_ERROR`) | ✅ Pass |
-| 3 | Invalid signature rejected without consuming challenge; valid EIP-191 signature succeeds with checksummed storage and updates `/api/auth/me` | ✅ Pass |
-| 4 | Concurrent replay attack rejected; second-wallet linking on same account rejected (`409 ACCOUNT_ALREADY_LINKED`) | ✅ Pass |
-| 5 | Expired challenge is rejected (`400 CHALLENGE_EXPIRED`) | ✅ Pass |
-| 6 | Cross-user challenge verification rejected (`404`); duplicate wallet linking rejected (`409 WALLET_ALREADY_LINKED` + DB unique index `11000`) | ✅ Pass |
-
-### Smart Contract Test Suite (Hardhat)
-
-The Hardhat project lives at `aegischain-blockchain/` (a sibling of the web app directory).
-
+### Frontend Test Suite (`21/21` passing)
 ```bash
-cd aegischain-blockchain
-npm install
-npx hardhat test
+cd client
+npm test
+```
+Covers: `apiTimeouts.test.js` (5), `blockchainService.test.js` (5), `documentVault.test.js` (6), `identityRevocation.test.js` (5).
+
+### Frontend Production Build
+```bash
+cd client
+npm run build
 ```
 
-All 15 tests passed in a single run (`npx hardhat test`, **15 passing — 817 ms**):
+---
 
-| # | Scenario | Result |
-|---|---|---|
-| 1 | Register an identity successfully | ✅ Pass |
-| 2 | Reject duplicate registration (same wallet) | ✅ Pass |
-| 3 | Update an existing active identity successfully | ✅ Pass |
-| 4 | Update the same identity multiple times | ✅ Pass |
-| 5 | Reject update from an unregistered wallet | ✅ Pass |
-| 6 | Reject update after identity is revoked | ✅ Pass |
-| 7 | Reject zero-value commitment in `updateIdentity` | ✅ Pass |
-| 8 | `getIdentity()` returns updated commitment | ✅ Pass |
-| 9 | Original `registeredAt` timestamp preserved after update | ✅ Pass |
-| 10 | `IdentityUpdated` event emitted with correct args | ✅ Pass |
-| 11 | Another wallet cannot update a different wallet's identity | ✅ Pass |
-| 12–15 | Existing verification, revocation, and owner tests | ✅ Pass |
+## 8. Production Database & Security Considerations
+
+- **Replica Set Required in Production**: Production deployments (`NODE_ENV=production`) enforce `tls: true` and must connect to **MongoDB Atlas** or another **MongoDB Replica Set** (in-memory fallback is strictly disabled in production). Multi-document ACID transactions protecting the last remaining admin require a Replica Set; standalone `mongod` is supported only for local development/testing.
+- **No Secrets on Frontend or On-Chain**: `PINATA_JWT`, `DOCUMENT_ENCRYPTION_KEY`, `JWT_SECRET`, and `MONGODB_URI` exist exclusively in `server/.env` and are never bundled into `client/dist/` or written on-chain.
+- **Stateless JWT Trade-Off**: JWTs are stored in `sessionStorage` (cleared on tab close and `401`) and expire after `1h`; there is no server-side token revocation list on logout.
+- **Public IPFS Pinning**: Files uploaded to Pinata (`network=public`) are AES-256-GCM ciphertext only; external IPFS nodes that cache a CID cannot decrypt it without MongoDB's `wrappedDek` and the server's `DOCUMENT_ENCRYPTION_KEY`.
 
 ---
 
-## 21. Phase 3 — Cryptographic Wallet Linking & Identity Verification Engine
+## 9. Limitations & Future Enhancements
 
-### Cryptographic Wallet Linking Flow (Off-Chain, No Gas)
-
-AegisChain enables linking an authenticated user's digital identity (`did:aegischain:<UUID>`) to an Ethereum wallet:
-
-1. **Challenge Request**: The authenticated frontend calls `POST /api/wallet/challenge` with `walletAddress`.
-2. **Challenge Construction**: The server verifies that neither the account nor the wallet is already linked, generates a 256-bit cryptographically secure nonce, sets a 5-minute TTL (`expiresAt`), and creates a structured EIP-191 message binding:
-   - Application domain
-   - User's AegisChain DID
-   - Checksummed wallet address
-   - Unique nonce
-   - Issued timestamp
-   - Expiry timestamp
-3. **Off-Chain Signing**: MetaMask prompts the user to sign the message (`personal_sign` / EIP-191). This requires **no gas** and sends no transaction to the blockchain.
-4. **Signature Verification & Atomic Consumption**:
-   - The frontend sends the challenge ID and signature to `POST /api/wallet/verify`.
-   - The server verifies the signature using `ethers.verifyMessage` **before** consuming the challenge.
-   - The challenge is consumed atomically (`usedAt: new Date()`) using a conditional MongoDB update to prevent concurrent replay.
-   - The checksummed address is stored on `User.walletAddress`, backed by a database-level partial unique index.
-
-### Identity Verification Engine
-
-The client-side Verification Engine bridges off-chain identity with on-chain commitments:
-
-1. Retrieves the user's AegisChain DID (`did:aegischain:...`).
-2. Calculates the expected commitment hash using `hashOpaqueIdToCommitment(did)`.
-3. Queries the on-chain IdentityRegistry V2 contract (`0xd9Cf1Cb6807021756E36a7f6bD6b422Ff7E3F874`) via `inspectAddressIdentity(linkedWallet)`.
-4. Checks that the identity is registered and not revoked.
-5. Performs normalized comparison (`String.trim().toLowerCase()`) between the expected DID commitment and the on-chain stored commitment.
-6. Returns an unambiguous status:
-   - `VERIFIED`: Linked wallet's on-chain commitment matches user's DID.
-   - `COMMITMENT_MISMATCH`: Wallet has an active commitment, but it does not match the current DID.
-   - `NOT_REGISTERED`: Linked wallet has not registered a commitment on-chain yet.
-   - `REVOKED`: Identity was permanently revoked on-chain.
-   - `WALLET_NOT_LINKED`: No wallet linked to the AegisChain account.
-
----
-
-## 22. Security considerations
-
-- **No PII or passwords on-chain**: The blockchain stores only opaque `bytes32` hashes. Names, emails, and passwords never leave the backend.
-- **No private keys in the app**: All signing is done by MetaMask in the user's browser. The frontend has no access to private keys or seed phrases.
-- **Wallet-ownership enforcement**: Only the wallet that registered an identity can call `updateIdentity`. The smart contract enforces this via `msg.sender` — frontend guards are UX only.
-- **Revocation is permanent**: A revoked identity cannot register, update, or be re-activated. This is enforced at the contract level.
-- **Historical data is immutable**: Updating a commitment replaces the current on-chain value, but all previous `IdentityUpdated` and `IdentityRegistered` events remain permanently on-chain.
-- **Gas fees required**: `registerIdentity` and `updateIdentity` are on-chain write transactions that require SepoliaETH. `verifyIdentity` and `getIdentity` are read-only and free.
-- **v1 contract unchanged**: The original deployed contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) is immutable and unmodified. Any wallets that interacted with v1 are unaffected.
-- **Sepolia only**: The app enforces Chain ID `11155111` and prompts the user to switch networks if MetaMask is on any other chain.
-
----
-
-## 23. Production Database Requirements
-
-- **Replica Set Required in Production**: Production deployments (`NODE_ENV=production`) must connect over TLS (`tls: true` is enforced automatically) to **MongoDB Atlas** or another **MongoDB Replica Set** (never an in-memory fallback).
-- **Standalone MongoDB for Local Development/Testing Only**: Single-node standalone `mongod` instances are supported only for local development and automated tests.
-- **Admin Role-Change Transaction Guarantee**: Multi-document ACID transactions used to protect the last remaining administrator (`PATCH /api/admin/users/:id/role`) require a Replica Set or sharded cluster; the non-transactional standalone fallback does not provide equivalent concurrency guarantees.
+- **Document Hash Anchoring**: Document `integrityHash` values are currently verified off-chain against MongoDB + Pinata; a separate `DocumentRegistry.sol` contract can be added in a future phase without modifying `IdentityRegistry` V2.
+- **Document Pagination UI**: The backend paginates `/api/documents/mine` and `/api/documents/user/:identityId` at `20` items per page; the frontend currently displays page 1.
+- **Server-Side Token Revocation**: Adding a Redis/MongoDB token denylist or `HttpOnly` refresh-token cookies is a planned future enhancement.

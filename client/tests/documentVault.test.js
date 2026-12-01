@@ -94,7 +94,12 @@ describe('Frontend Document Vault & Service Tests', () => {
       }
       if (url === '/api/documents/doc1/verify') {
         return new Response(
-          JSON.stringify({ verified: true, integrityStatus: 'INTACT', cid: 'bafy123' }),
+          JSON.stringify({
+            verified: true,
+            integrityStatus: 'INTACT',
+            verificationStatus: 'verified',
+            cid: 'bafy123',
+          }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -124,6 +129,7 @@ describe('Frontend Document Vault & Service Tests', () => {
     const verifyRes = await documentService.verifyDocument('doc1');
     assert.equal(verifyRes.verified, true);
     assert.equal(verifyRes.integrityStatus, 'INTACT');
+    assert.equal(verifyRes.verificationStatus, 'verified');
 
     const downloadRes = await documentService.downloadDocument('doc1');
     assert.equal(downloadRes.filename, 'my-id.pdf');
@@ -136,23 +142,48 @@ describe('Frontend Document Vault & Service Tests', () => {
     );
   });
 
-  it('4. documentService.deleteDocument() issues DELETE request with auth header', async () => {
+  it('4. documentService.deleteDocument() issues DELETE request and surfaces unpinned status and errors', async () => {
     let methodUsed = null;
     let urlUsed = null;
 
     globalThis.fetch = async (url, init) => {
       urlUsed = url;
       methodUsed = init.method;
-      return new Response(JSON.stringify({ message: 'Deleted', id: 'doc1' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      if (url === '/api/documents/doc1') {
+        return new Response(
+          JSON.stringify({
+            message: 'Document unpinned from Pinata and deleted.',
+            id: 'doc1',
+            unpinned: true,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'PINATA_FILE_NOT_FOUND',
+            message: 'Pinata file not found for the specified CID.',
+          },
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } }
+      );
     };
 
     const res = await documentService.deleteDocument('doc1');
     assert.equal(urlUsed, '/api/documents/doc1');
     assert.equal(methodUsed, 'DELETE');
     assert.equal(res.id, 'doc1');
+    assert.equal(res.unpinned, true);
+    assert.equal(res.message, 'Document unpinned from Pinata and deleted.');
+
+    await assert.rejects(
+      () => documentService.deleteDocument('missing-on-pinata'),
+      (err) => err.status === 404 && err.code === 'PINATA_FILE_NOT_FOUND'
+    );
   });
 
   it('5. Dashboard role-based tabs and DocumentVault / IdentityDirectory render securely', () => {
@@ -174,5 +205,23 @@ describe('Frontend Document Vault & Service Tests', () => {
       React.createElement(IdentityDirectory, { userRole: 'verifier' })
     );
     assert.ok(dirVerifierHtml.includes('IDENTITY DIRECTORY'));
+  });
+
+  it('6. DocumentVault and IdentityDirectory only claim unpinned when backend confirms unpinned: true', async () => {
+    const fs = await import('node:fs');
+    const vaultSource = fs.readFileSync(
+      new URL('../src/components/DocumentVault.jsx', import.meta.url),
+      'utf8'
+    );
+    const dirSource = fs.readFileSync(
+      new URL('../src/components/IdentityDirectory.jsx', import.meta.url),
+      'utf8'
+    );
+
+    for (const src of [vaultSource, dirSource]) {
+      assert.ok(src.includes('res?.unpinned'), 'UI must check res?.unpinned before claiming Pinata unpinning');
+      assert.ok(src.includes('Deletion Status Unconfirmed'), 'UI must warn if unpinned confirmation is missing');
+      assert.ok(src.includes("title: 'Delete Failed'"), 'UI must surface Delete Failed alert on API errors');
+    }
   });
 });

@@ -421,3 +421,63 @@ test('11. Gateway transport security enforces HTTPS in production and blocks HTT
   );
   assert.equal(seenRedirectMode, 'error');
 });
+
+test('12. unpinDocument uses stored fileId first, falls back to CID lookup, and deletes duplicate CID records', async () => {
+  // 1. Direct deletion using stored fileId skips GET lookup
+  const directCalls = [];
+  const directFetch = async (url, init) => {
+    directCalls.push({ url, method: init.method });
+    return new Response(JSON.stringify({ data: {} }), { status: 200 });
+  };
+
+  const directRes = await unpinDocument(VALID_CID_V0, {
+    jwt: MOCK_JWT,
+    fileId: MOCK_FILE_ID,
+    fetchImpl: directFetch,
+  });
+  assert.deepEqual(directCalls, [
+    { url: `${PINATA_V3_FILES_PUBLIC_URL}/${encodeURIComponent(MOCK_FILE_ID)}`, method: 'DELETE' },
+  ]);
+  assert.deepEqual(directRes, { unpinned: true, cid: VALID_CID_V0, fileId: MOCK_FILE_ID });
+
+  // 2. Fallback when stored fileId returns 404, deleting ALL duplicate CID records
+  const dupCalls = [];
+  const dupFetch = async (url, init) => {
+    dupCalls.push({ url, method: init.method });
+    if (init.method === 'DELETE' && url.endsWith('/stale-file-id')) {
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    }
+    if (init.method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          data: {
+            files: [
+              { id: 'dup-id-1', cid: VALID_CID_V0 },
+              { id: 'unrelated-id', cid: VALID_CID_V1 },
+              { id: 'dup-id-2', cid: VALID_CID_V0 },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (init.method === 'DELETE') {
+      return new Response(JSON.stringify({ data: {} }), { status: 200 });
+    }
+    return new Response('Unexpected', { status: 500 });
+  };
+
+  const dupRes = await unpinDocument(VALID_CID_V0, {
+    jwt: MOCK_JWT,
+    fileId: 'stale-file-id',
+    fetchImpl: dupFetch,
+  });
+
+  assert.deepEqual(dupCalls, [
+    { url: `${PINATA_V3_FILES_PUBLIC_URL}/stale-file-id`, method: 'DELETE' },
+    { url: `${PINATA_V3_FILES_PUBLIC_URL}?cid=${encodeURIComponent(VALID_CID_V0)}`, method: 'GET' },
+    { url: `${PINATA_V3_FILES_PUBLIC_URL}/dup-id-1`, method: 'DELETE' },
+    { url: `${PINATA_V3_FILES_PUBLIC_URL}/dup-id-2`, method: 'DELETE' },
+  ]);
+  assert.deepEqual(dupRes, { unpinned: true, cid: VALID_CID_V0, fileId: 'dup-id-1' });
+});

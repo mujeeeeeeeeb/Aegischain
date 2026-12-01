@@ -267,7 +267,8 @@ export async function retrieveEncryptedDocument(cid, options = {}) {
 }
 
 /**
- * Looks up the exact Pinata v3 public file ID for a CID, then deletes only that file.
+ * Deletes a Pinata v3 public file by its stored file ID when available, or
+ * falls back to looking up all Pinata v3 public file IDs for the CID and deleting all of them.
  */
 export async function unpinDocument(cid, options = {}) {
   if (!isValidCid(cid)) {
@@ -282,7 +283,54 @@ export async function unpinDocument(cid, options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_TIMEOUT_MS;
 
-  // Step 1: Lookup Pinata file ID by exact CID
+  const deleteByFileId = async (targetFileId) => {
+    const deleteUrl = `${PINATA_V3_FILES_PUBLIC_URL}/${encodeURIComponent(targetFileId)}`;
+    const deleteResponse = await fetchWithTimeout(
+      fetchImpl,
+      deleteUrl,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+        },
+      },
+      timeoutMs
+    );
+
+    if (deleteResponse.ok) {
+      return { ok: true, notFound: false };
+    }
+
+    if (deleteResponse.status === 404) {
+      return { ok: false, notFound: true };
+    }
+
+    throw new PinataServiceError(`Pinata unpin failed with HTTP ${deleteResponse.status}.`, {
+      status:
+        deleteResponse.status === 401 || deleteResponse.status === 403
+          ? 502
+          : deleteResponse.status,
+      code: 'PINATA_UNPIN_FAILED',
+    });
+  };
+
+  // Step 1: Prefer deleting directly using the stored Pinata file ID when available.
+  const storedFileId =
+    typeof options.fileId === 'string' && options.fileId.trim() ? options.fileId.trim() : null;
+
+  if (storedFileId) {
+    const directDelete = await deleteByFileId(storedFileId);
+    if (directDelete.ok) {
+      return {
+        unpinned: true,
+        cid: normalizedCid,
+        fileId: storedFileId,
+      };
+    }
+    // If storedFileId returned 404, fall through to CID lookup in case the file ID changed or duplicates exist.
+  }
+
+  // Step 2: Fallback CID lookup (for legacy documents without pinataFileId, or stale fileId).
   const lookupUrl = `${PINATA_V3_FILES_PUBLIC_URL}?cid=${encodeURIComponent(normalizedCid)}`;
   const lookupResponse = await fetchWithTimeout(
     fetchImpl,
@@ -321,7 +369,7 @@ export async function unpinDocument(cid, options = {}) {
     });
   }
 
-  const matchedFile = files.find(
+  const matchedFiles = files.filter(
     (entry) =>
       typeof entry?.cid === 'string' &&
       entry.cid.trim() === normalizedCid &&
@@ -329,44 +377,30 @@ export async function unpinDocument(cid, options = {}) {
       entry.id.trim().length > 0
   );
 
-  if (!matchedFile) {
+  if (matchedFiles.length === 0) {
     throw new PinataServiceError('Pinata file not found for the specified CID.', {
       status: 404,
       code: 'PINATA_FILE_NOT_FOUND',
     });
   }
 
-  const fileId = matchedFile.id.trim();
-
-  // Step 2: Delete only the exact matched file ID
-  const deleteUrl = `${PINATA_V3_FILES_PUBLIC_URL}/${encodeURIComponent(fileId)}`;
-  const deleteResponse = await fetchWithTimeout(
-    fetchImpl,
-    deleteUrl,
-    {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${jwt}`,
-      },
-    },
-    timeoutMs
-  );
-
-  if (!deleteResponse.ok) {
-    throw new PinataServiceError(`Pinata unpin failed with HTTP ${deleteResponse.status}.`, {
-      status:
-        deleteResponse.status === 404
-          ? 404
-          : deleteResponse.status === 401 || deleteResponse.status === 403
-            ? 502
-            : deleteResponse.status,
-      code: 'PINATA_UNPIN_FAILED',
-    });
+  // Step 3: Delete all matching Pinata file records for this CID.
+  const deletedFileIds = [];
+  for (const entry of matchedFiles) {
+    const fileId = entry.id.trim();
+    const result = await deleteByFileId(fileId);
+    if (!result.ok && result.notFound) {
+      throw new PinataServiceError('Pinata unpin failed with HTTP 404.', {
+        status: 404,
+        code: 'PINATA_UNPIN_FAILED',
+      });
+    }
+    deletedFileIds.push(fileId);
   }
 
   return {
     unpinned: true,
     cid: normalizedCid,
-    fileId,
+    fileId: deletedFileIds[0],
   };
 }

@@ -171,6 +171,7 @@ export function createDocumentHandlers(deps = {}) {
         mimeType,
         sizeBytes,
         cid: pinResult.cid,
+        pinataFileId: pinResult.fileId || null,
         integrityHash: encrypted.integrityHash,
         encryption: {
           algorithm: encrypted.algorithm,
@@ -184,7 +185,7 @@ export function createDocumentHandlers(deps = {}) {
     } catch (dbErr) {
       // Compensating cleanup: attempt to unpin orphaned ciphertext if DB persistence fails.
       try {
-        await unpinDocument(pinResult.cid);
+        await unpinDocument(pinResult.cid, { fileId: pinResult.fileId || null });
       } catch {
         console.error(`Orphaned Pinata CID cleanup failed for ${pinResult.cid}`);
       }
@@ -290,16 +291,25 @@ export function createDocumentHandlers(deps = {}) {
       // Zero out decrypted plaintext immediately (never returned by /verify)
       result.plaintext.fill(0);
 
+      await DocumentModel.updateOne(
+        { _id: doc._id },
+        { $set: { verificationStatus: 'verified' } }
+      );
+
       res.json({
         verified: true,
         integrityStatus: 'INTACT',
         id: String(doc._id),
         cid: doc.cid,
         integrityHash: result.integrityHash,
-        verificationStatus: doc.verificationStatus,
+        verificationStatus: 'verified',
         verifiedAt: new Date().toISOString(),
       });
     } catch {
+      await DocumentModel.updateOne(
+        { _id: doc._id },
+        { $set: { verificationStatus: 'rejected' } }
+      );
       throw new ApiError(
         422,
         'INTEGRITY_VERIFICATION_FAILED',
@@ -380,7 +390,7 @@ export function createDocumentHandlers(deps = {}) {
       throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid document ID.');
     }
 
-    const doc = await DocumentModel.findById(id);
+    const doc = await DocumentModel.findById(id).select('+pinataFileId');
     if (!doc) {
       throw new ApiError(404, 'DOCUMENT_NOT_FOUND', 'Document not found.');
     }
@@ -389,37 +399,23 @@ export function createDocumentHandlers(deps = {}) {
       throw new ApiError(403, 'FORBIDDEN', 'Only the document owner or an admin can delete this document.');
     }
 
-    // Note: Concurrent deletion requests for the same document may trigger redundant Pinata
-    // lookup/unpin calls before the MongoDB record is removed; the 404 PINATA_FILE_NOT_FOUND
-    // handler below keeps database cleanup consistent without requiring a distributed lock.
-    let alreadyMissingOnPinata = false;
+    // Preserve MongoDB record on any Pinata failure (including 404 PINATA_FILE_NOT_FOUND)
+    // so the caller never loses tracking while a CID might still be pinned on Pinata.
     try {
-      await unpinDocument(doc.cid);
+      await unpinDocument(doc.cid, { fileId: doc.pinataFileId || null });
     } catch (err) {
-      if (
-        err instanceof PinataServiceError &&
-        err.code === 'PINATA_FILE_NOT_FOUND' &&
-        err.status === 404
-      ) {
-        alreadyMissingOnPinata = true;
-        console.warn(`Pinata file already absent for CID ${doc.cid}; removing stale MongoDB record.`);
-      } else {
-        // Preserve MongoDB record on genuine Pinata failure so the caller does not silently lose tracking.
-        const mapped = mapCryptoOrPinataError(err);
-        if (mapped) throw mapped;
-        throw err;
-      }
+      const mapped = mapCryptoOrPinataError(err);
+      if (mapped) throw mapped;
+      throw err;
     }
 
     await DocumentModel.deleteOne({ _id: doc._id });
 
     res.json({
-      message: alreadyMissingOnPinata
-        ? 'Document was already absent on Pinata and its database record was removed.'
-        : 'Document unpinned from Pinata and deleted.',
+      message: 'Document unpinned from Pinata and deleted.',
       id: String(doc._id),
       cid: doc.cid,
-      alreadyMissingOnPinata,
+      unpinned: true,
       note: 'Unpinning removes the pin from Pinata but does not guarantee removal from external IPFS nodes.',
     });
   });

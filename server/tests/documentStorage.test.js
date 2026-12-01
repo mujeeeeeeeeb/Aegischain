@@ -63,12 +63,12 @@ const mockPinataDeps = {
     }
     return Buffer.from(pinataStore.get(cid));
   },
-  unpinDocument: async (cid) => {
+  unpinDocument: async (cid, opts) => {
     if (pinataHooks.onUnpin) {
-      return pinataHooks.onUnpin(cid);
+      return pinataHooks.onUnpin(cid, opts);
     }
     pinataStore.delete(cid);
-    return { unpinned: true, cid };
+    return { unpinned: true, cid, fileId: opts?.fileId || null };
   },
 };
 
@@ -703,7 +703,13 @@ test('14. Hides filename/documentType from Pinata, cleans up 404 missing Pinata 
     pinataArgKeys = Object.keys(arg);
     const cid = generateValidCid();
     pinataStore.set(cid, Buffer.from(arg.ciphertext));
-    return { cid, pinSize: arg.ciphertext.length, timestamp: new Date().toISOString(), filename: 'aegis-opaque.enc' };
+    return {
+      cid,
+      fileId: 'pinata-file-id-123',
+      pinSize: arg.ciphertext.length,
+      timestamp: new Date().toISOString(),
+      filename: 'aegis-opaque.enc',
+    };
   };
 
   const upRes = await uploadMultipart({
@@ -715,15 +721,17 @@ test('14. Hides filename/documentType from Pinata, cleans up 404 missing Pinata 
   assert.deepEqual(pinataArgKeys, ['ciphertext'], 'Controller must not forward filename or documentType to Pinata');
   assert.equal(upRes.data.document.originalName, 'alice-secret-passport.pdf');
   assert.equal(upRes.data.document.documentType, 'passport');
+  assert.equal(upRes.data.document.pinataFileId, undefined, 'pinataFileId must not be exposed in API responses');
 
   const docId = upRes.data.document.id;
+  const storedWithFileId = await IdentityDocument.findById(docId).select('+pinataFileId');
+  assert.equal(storedWithFileId.pinataFileId, 'pinata-file-id-123');
+  assert.equal((await IdentityDocument.findById(docId)).pinataFileId, undefined);
 
-  // Genuine Pinata errors (403, 500, timeout, network) preserve the MongoDB record
+  // Genuine Pinata errors (lookup failure, timeout) preserve the MongoDB record
   for (const [status, code] of [
     [502, 'PINATA_LOOKUP_FAILED'],
-    [500, 'PINATA_UNPIN_FAILED'],
     [504, 'PINATA_TIMEOUT'],
-    [502, 'PINATA_NETWORK_ERROR'],
   ]) {
     pinataHooks.onUnpin = async () => {
       throw new PinataServiceError(`Simulated ${code}`, { status, code });
@@ -736,7 +744,7 @@ test('14. Hides filename/documentType from Pinata, cleans up 404 missing Pinata 
     assert.ok(await IdentityDocument.findById(docId), `MongoDB record must be preserved on ${code}`);
   }
 
-  // Already-missing Pinata file (404 PINATA_FILE_NOT_FOUND): Verifier still blocked (403), Owner succeeds (200)
+  // Missing Pinata file (404 PINATA_FILE_NOT_FOUND): Verifier blocked (403), Owner gets 404 and MongoDB record is preserved
   pinataHooks.onUnpin = async () => {
     throw new PinataServiceError('Pinata file not found.', { status: 404, code: 'PINATA_FILE_NOT_FOUND' });
   };
@@ -748,12 +756,142 @@ test('14. Hides filename/documentType from Pinata, cleans up 404 missing Pinata 
   assert.equal(verifierDel.status, 403);
   assert.ok(await IdentityDocument.findById(docId));
 
+  const missingPinataDel = await fetch(`${baseUrl}/api/documents/${docId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(missingPinataDel.status, 404);
+  const missingPinataBody = await missingPinataDel.json();
+  assert.equal(missingPinataBody.error.code, 'PINATA_FILE_NOT_FOUND');
+  assert.ok(await IdentityDocument.findById(docId), 'MongoDB record must be preserved when Pinata returns 404');
+
+  // Successful unpin passes stored pinataFileId and removes MongoDB record with unpinned: true
+  let unpinArgs = null;
+  pinataHooks.onUnpin = async (cid, opts) => {
+    unpinArgs = { cid, opts };
+    pinataStore.delete(cid);
+    return { unpinned: true, cid, fileId: opts?.fileId || null };
+  };
+
   const ownerDel = await fetch(`${baseUrl}/api/documents/${docId}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${aliceToken}` },
   });
   assert.equal(ownerDel.status, 200);
   const ownerDelBody = await ownerDel.json();
-  assert.equal(ownerDelBody.alreadyMissingOnPinata, true);
+  assert.equal(ownerDelBody.unpinned, true);
+  assert.equal(unpinArgs.opts.fileId, 'pinata-file-id-123');
   assert.equal(await IdentityDocument.findById(docId), null);
+
+  // Older document without stored pinataFileId still deletes safely with fileId: null fallback
+  const legacyDoc = await IdentityDocument.create({
+    owner: alice._id,
+    identityId: alice.identityId,
+    documentType: 'passport',
+    originalName: 'legacy.pdf',
+    mimeType: 'application/pdf',
+    sizeBytes: 128,
+    cid: generateValidCid(),
+    integrityHash: '0x' + 'a'.repeat(64),
+    encryption: {
+      algorithm: 'aes-256-gcm',
+      envelopeVersion: 2,
+      keyVersion: 'v1',
+      iv: 'a'.repeat(24),
+      authTag: 'b'.repeat(32),
+      wrappedDek: 'v1:' + 'a'.repeat(24) + ':' + 'b'.repeat(32) + ':' + 'c'.repeat(64),
+    },
+  });
+  let legacyUnpinArgs = null;
+  pinataHooks.onUnpin = async (cid, opts) => {
+    legacyUnpinArgs = { cid, opts };
+    return { unpinned: true, cid, fileId: 'fallback-id' };
+  };
+  const legacyDel = await fetch(`${baseUrl}/api/documents/${legacyDoc._id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(legacyDel.status, 200);
+  assert.equal(legacyUnpinArgs.opts.fileId, null);
+  assert.equal(await IdentityDocument.findById(legacyDoc._id), null);
+});
+
+test('15. Persists verificationStatus to MongoDB on verify success/tamper and preserves status on Pinata errors', async () => {
+  const alice = await createTestUser({ name: 'Alice Verify', email: 'alice-verify@example.com', role: 'user' });
+  const verifier = await createTestUser({ name: 'Verifier Verify', email: 'verifier-verify@example.com', role: 'verifier' });
+  const aliceToken = signUserToken(alice);
+  const verifierToken = signUserToken(verifier);
+
+  const upRes = await uploadMultipart({
+    token: aliceToken,
+    filename: 'application-form.pdf',
+    documentType: 'passport',
+  });
+  assert.equal(upRes.status, 201);
+  assert.equal(upRes.data.document.verificationStatus, 'pending');
+  const docId = upRes.data.document.id;
+
+  // Pinata timeout failure must NOT mark document as rejected
+  pinataHooks.onRetrieve = async () => {
+    throw new PinataServiceError('Simulated PINATA_TIMEOUT', { status: 504, code: 'PINATA_TIMEOUT' });
+  };
+  const pinataErrRes = await fetch(`${baseUrl}/api/documents/${docId}/verify`, {
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(pinataErrRes.status, 504);
+  assert.equal((await IdentityDocument.findById(docId)).verificationStatus, 'pending');
+  pinataHooks.onRetrieve = null;
+
+  // Successful verification persists 'verified' in MongoDB and returns it in API responses
+  const verifyRes = await fetch(`${baseUrl}/api/documents/${docId}/verify`, {
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(verifyRes.status, 200);
+  const verifyBody = await verifyRes.json();
+  assert.equal(verifyBody.verified, true);
+  assert.equal(verifyBody.integrityStatus, 'INTACT');
+  assert.equal(verifyBody.verificationStatus, 'verified');
+
+  const verifiedDoc = await IdentityDocument.findById(docId);
+  assert.equal(verifiedDoc.verificationStatus, 'verified');
+
+  // Subsequent list calls (owner /mine and verifier /user/:identityId) return 'verified'
+  const mineRes = await fetch(`${baseUrl}/api/documents/mine`, {
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(mineRes.status, 200);
+  const mineBody = await mineRes.json();
+  assert.equal(mineBody.documents[0].verificationStatus, 'verified');
+
+  const dirRes = await fetch(`${baseUrl}/api/documents/user/${alice.identityId}`, {
+    headers: { Authorization: `Bearer ${verifierToken}` },
+  });
+  assert.equal(dirRes.status, 200);
+  const dirBody = await dirRes.json();
+  assert.equal(dirBody.documents[0].verificationStatus, 'verified');
+
+  // Pinata failure on an already-verified document must preserve 'verified'
+  pinataHooks.onRetrieve = async () => {
+    throw new PinataServiceError('Simulated gateway error', { status: 502, code: 'PINATA_NETWORK_ERROR' });
+  };
+  const pinataErrAfterVerify = await fetch(`${baseUrl}/api/documents/${docId}/verify`, {
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(pinataErrAfterVerify.status, 502);
+  assert.equal((await IdentityDocument.findById(docId)).verificationStatus, 'verified');
+  pinataHooks.onRetrieve = null;
+
+  // Genuine cryptographic/integrity failure (422) persists 'rejected'
+  const stored = pinataStore.get(verifiedDoc.cid);
+  const tampered = Buffer.from(stored);
+  tampered[tampered.length - 1] ^= 0xff;
+  pinataStore.set(verifiedDoc.cid, tampered);
+
+  const tamperRes = await fetch(`${baseUrl}/api/documents/${docId}/verify`, {
+    headers: { Authorization: `Bearer ${aliceToken}` },
+  });
+  assert.equal(tamperRes.status, 422);
+  const tamperBody = await tamperRes.json();
+  assert.equal(tamperBody.error.code, 'INTEGRITY_VERIFICATION_FAILED');
+  assert.equal((await IdentityDocument.findById(docId)).verificationStatus, 'rejected');
 });

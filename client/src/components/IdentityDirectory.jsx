@@ -144,6 +144,12 @@ export default function IdentityDirectory({ userRole = 'verifier' }) {
     setDocsAlert(null);
     try {
       const res = await documentService.verifyDocument(doc.id);
+      const nextStatus = res.verificationStatus || 'verified';
+      setUserDocs((prev) =>
+        prev.map((item) =>
+          item.id === doc.id ? { ...item, verificationStatus: nextStatus } : item
+        )
+      );
       setDocVerifyResults((prev) => ({
         ...prev,
         [doc.id]: {
@@ -158,6 +164,13 @@ export default function IdentityDirectory({ userRole = 'verifier' }) {
         message: `${doc.originalName} matches its stored SHA-256 hash and GCM tag.`,
       });
     } catch (err) {
+      if (err?.code === 'INTEGRITY_VERIFICATION_FAILED') {
+        setUserDocs((prev) =>
+          prev.map((item) =>
+            item.id === doc.id ? { ...item, verificationStatus: 'rejected' } : item
+          )
+        );
+      }
       setDocVerifyResults((prev) => ({
         ...prev,
         [doc.id]: {
@@ -198,13 +211,17 @@ export default function IdentityDirectory({ userRole = 'verifier' }) {
     setDocActionId(doc.id);
     setDocsAlert(null);
     try {
-      await documentService.deleteDocument(doc.id);
+      const res = await documentService.deleteDocument(doc.id);
       setConfirmDeleteDocId(null);
       setUserDocs((prev) => prev.filter((item) => item.id !== doc.id));
       setDocsAlert({
-        type: 'success',
-        title: 'Document Deleted',
-        message: `${doc.originalName} was unpinned from Pinata and removed.`,
+        type: res?.unpinned ? 'success' : 'warning',
+        title: res?.unpinned ? 'Document Deleted' : 'Deletion Status Unconfirmed',
+        message:
+          res?.message ||
+          (res?.unpinned
+            ? `${doc.originalName} was unpinned from Pinata and removed.`
+            : `${doc.originalName} was removed, but Pinata unpin confirmation was not received.`),
       });
     } catch (err) {
       setDocsAlert({
@@ -401,16 +418,19 @@ export default function IdentityDirectory({ userRole = 'verifier' }) {
                           </div>
                         </td>
                         <td>
-                          {integrity ? (
-                            <div className="rbac-verify-cell">
-                              <span className={`pill ${integrity.intact ? '' : 'pill--white'}`}>
-                                {integrity.label}
-                              </span>
-                              <span className="muted rbac-sub">{integrity.message}</span>
-                            </div>
-                          ) : (
-                            <span className="muted">Not verified</span>
-                          )}
+                          <div className="rbac-verify-cell">
+                            <span className={`pill ${doc.verificationStatus === 'verified' ? '' : 'pill--white'}`}>
+                              {String(doc.verificationStatus || 'pending').toUpperCase()}
+                            </span>
+                            {integrity && (
+                              <>
+                                <span className={`pill ${integrity.intact ? '' : 'pill--white'}`}>
+                                  {integrity.label}
+                                </span>
+                                <span className="muted rbac-sub">{integrity.message}</span>
+                              </>
+                            )}
+                          </div>
                         </td>
                         <td>
                           <div className="rbac-role-actions">

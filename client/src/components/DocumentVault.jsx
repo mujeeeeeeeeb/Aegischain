@@ -98,6 +98,12 @@ export default function DocumentVault() {
     setStatusAlert(null);
     try {
       const res = await documentService.verifyDocument(doc.id);
+      const nextStatus = res.verificationStatus || 'verified';
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.id === doc.id ? { ...item, verificationStatus: nextStatus } : item
+        )
+      );
       setVerifyResults((prev) => ({
         ...prev,
         [doc.id]: {
@@ -112,6 +118,13 @@ export default function DocumentVault() {
         message: `${doc.originalName} matches its stored cryptographic SHA-256 hash and GCM tag.`,
       });
     } catch (err) {
+      if (err?.code === 'INTEGRITY_VERIFICATION_FAILED') {
+        setDocuments((prev) =>
+          prev.map((item) =>
+            item.id === doc.id ? { ...item, verificationStatus: 'rejected' } : item
+          )
+        );
+      }
       setVerifyResults((prev) => ({
         ...prev,
         [doc.id]: {
@@ -156,12 +169,16 @@ export default function DocumentVault() {
     setDeletingId(doc.id);
     setStatusAlert(null);
     try {
-      await documentService.deleteDocument(doc.id);
+      const res = await documentService.deleteDocument(doc.id);
       setConfirmDeleteId(null);
       setStatusAlert({
-        type: 'success',
-        title: 'Document Deleted',
-        message: `${doc.originalName} was unpinned from Pinata and removed from your vault.`,
+        type: res?.unpinned ? 'success' : 'warning',
+        title: res?.unpinned ? 'Document Deleted' : 'Deletion Status Unconfirmed',
+        message:
+          res?.message ||
+          (res?.unpinned
+            ? `${doc.originalName} was unpinned from Pinata and removed from your vault.`
+            : `${doc.originalName} was removed, but Pinata unpin confirmation was not received.`),
       });
       await fetchDocuments();
     } catch (err) {
@@ -288,7 +305,7 @@ export default function DocumentVault() {
                     </td>
                     <td>
                       <div className="rbac-verify-cell">
-                        <span className="pill pill--white">
+                        <span className={`pill ${doc.verificationStatus === 'verified' ? '' : 'pill--white'}`}>
                           {String(doc.verificationStatus || 'pending').toUpperCase()}
                         </span>
                         {verifyInfo && (

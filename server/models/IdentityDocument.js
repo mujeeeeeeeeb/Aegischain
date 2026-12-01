@@ -77,6 +77,7 @@ function stripSensitiveEncryption(_doc, ret) {
     delete ret.encryption.wrappedDek;
     delete ret.encryption.keyVersion;
   }
+  delete ret.pinataFileId;
   return ret;
 }
 
@@ -127,6 +128,12 @@ const identityDocumentSchema = new mongoose.Schema(
         validator: (v) => isValidCid(v),
         message: 'CID must be a valid IPFS CIDv0 or CIDv1.',
       },
+    },
+    pinataFileId: {
+      type: String,
+      default: null,
+      trim: true,
+      select: false,
     },
     integrityHash: {
       type: String,
