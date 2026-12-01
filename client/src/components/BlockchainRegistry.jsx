@@ -5,6 +5,7 @@ import {
   SEPOLIA_CHAIN_ID,
   connectWallet,
   fetchContractOwner,
+  generateRandomSalt,
   getWalletState,
   hashOpaqueIdToCommitment,
   inspectAddressIdentity,
@@ -56,11 +57,17 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
 
   // Register panel
   const [commitmentInput, setCommitmentInput]   = useState('');
+  const [pendingRegisterSalt, setPendingRegisterSalt] = useState(null);
   const [registerStatus, setRegisterStatus]     = useState(null);
 
   // Update panel
   const [updateInput, setUpdateInput]           = useState('');
+  const [pendingUpdateSalt, setPendingUpdateSalt] = useState(null);
   const [updateStatus, setUpdateStatus]         = useState(null);
+
+  // Persisted salt for verification engine
+  const [persistedSalt, setPersistedSalt]       = useState(null);
+  const [saltLoaded, setSaltLoaded]             = useState(false);
 
   // Verify & inspect panel
   const [lookupAddress, setLookupAddress]       = useState('');
@@ -82,7 +89,33 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
 
   // ── Context loader ──────────────────────────────────────────────────────────
 
-  const runVerificationEngine = useCallback(async () => {
+  useEffect(() => {
+    let active = true;
+    if (!userIdentityId) {
+      setPersistedSalt(null);
+      setSaltLoaded(true);
+      return undefined;
+    }
+    setSaltLoaded(false);
+    walletService
+      .getCommitmentSalt()
+      .then((data) => {
+        if (!active) return;
+        setPersistedSalt(data?.salt || null);
+      })
+      .catch(() => {
+        if (!active) return;
+        setPersistedSalt(null);
+      })
+      .finally(() => {
+        if (active) setSaltLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [userIdentityId]);
+
+  const runVerificationEngine = useCallback(async (saltOverride = undefined) => {
     const requestId = ++engineRequestIdRef.current;
     if (!linkedWalletAddress || !wallet?.isSepolia) {
       setEngineResult(null);
@@ -91,9 +124,11 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
     setEngineLoading(true);
     setEngineError('');
     try {
+      const activeSalt = saltOverride !== undefined ? saltOverride : persistedSalt;
       const result = await verifyLinkedIdentityOnChain({
         identityId: userIdentityId,
         walletAddress: linkedWalletAddress,
+        salt: activeSalt,
       });
       if (requestId !== engineRequestIdRef.current) return;
       setEngineResult(result);
@@ -105,7 +140,7 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
         setEngineLoading(false);
       }
     }
-  }, [linkedWalletAddress, userIdentityId, wallet?.isSepolia]);
+  }, [linkedWalletAddress, persistedSalt, userIdentityId, wallet?.isSepolia]);
 
   const loadSepoliaContext = useCallback(async (walletState) => {
     if (!walletState?.isSepolia) {
@@ -134,12 +169,12 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
   }, []);
 
   useEffect(() => {
-    if (wallet?.isSepolia && linkedWalletAddress) {
+    if (wallet?.isSepolia && linkedWalletAddress && saltLoaded) {
       runVerificationEngine();
-    } else {
+    } else if (!wallet?.isSepolia || !linkedWalletAddress) {
       setEngineResult(null);
     }
-  }, [wallet?.isSepolia, linkedWalletAddress, runVerificationEngine]);
+  }, [wallet?.isSepolia, linkedWalletAddress, saltLoaded, runVerificationEngine]);
 
   // ── MetaMask event listeners ────────────────────────────────────────────────
 
@@ -249,13 +284,17 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
 
   function handleGenerateCommitment() {
     if (!userIdentityId) return;
-    setCommitmentInput(hashOpaqueIdToCommitment(userIdentityId));
+    const newSalt = generateRandomSalt();
+    setPendingRegisterSalt(newSalt);
+    setCommitmentInput(hashOpaqueIdToCommitment(userIdentityId, newSalt));
     setRegisterStatus(null);
   }
 
   function handleGenerateUpdateCommitment() {
     if (!userIdentityId) return;
-    setUpdateInput(hashOpaqueIdToCommitment(userIdentityId));
+    const newSalt = generateRandomSalt();
+    setPendingUpdateSalt(newSalt);
+    setUpdateInput(hashOpaqueIdToCommitment(userIdentityId, newSalt));
     setUpdateStatus(null);
   }
 
@@ -273,13 +312,26 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
       const tx = await submitRegisterIdentity(trimmed);
       setRegisterStatus({ type: 'pending', message: 'Transaction submitted. Waiting for Sepolia block confirmation...', txHash: tx.hash });
       await tx.wait();
-      setRegisterStatus({ type: 'success', message: 'Identity commitment registered on Ethereum Sepolia.', txHash: tx.hash });
+
+      let nextSalt = persistedSalt;
+      if (
+        pendingRegisterSalt &&
+        hashOpaqueIdToCommitment(userIdentityId, pendingRegisterSalt).toLowerCase() === trimmed.toLowerCase()
+      ) {
+        const saved = await walletService.saveCommitmentSalt(pendingRegisterSalt);
+        nextSalt = saved.salt;
+        setPersistedSalt(nextSalt);
+        setPendingRegisterSalt(null);
+      }
+
+      setRegisterStatus({ type: 'success', message: 'Randomized identity commitment registered on Ethereum Sepolia.', txHash: tx.hash });
       if (wallet?.address) {
         const details = await inspectAddressIdentity(wallet.address);
         setLookupResult(details);
         setLookupAddress(wallet.address);
       }
-      await runVerificationEngine();
+      await onWalletLinked?.();
+      await runVerificationEngine(nextSalt);
     } catch (err) {
       setRegisterStatus({ type: 'error', message: parseBlockchainError(err) });
     }
@@ -292,6 +344,17 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
     const trimmed = updateInput.trim();
     if (!isValidBytes32(trimmed)) {
       setUpdateStatus({ type: 'error', message: 'Enter a valid non-zero bytes32 hex value (0x followed by 64 hex characters).' });
+      return;
+    }
+    if (!linkedWalletAddress) {
+      setUpdateStatus({ type: 'error', message: 'Link your MetaMask wallet to your AegisChain account before rotating your commitment.' });
+      return;
+    }
+    if (wallet?.address?.toLowerCase() !== linkedWalletAddress.toLowerCase()) {
+      setUpdateStatus({
+        type: 'error',
+        message: `Switch MetaMask to your linked wallet (${linkedWalletAddress}) to rotate your commitment.`,
+      });
       return;
     }
     // UX guard: block if unregistered or revoked (contract is the security authority)
@@ -310,13 +373,26 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
       const tx = await submitUpdateIdentity(trimmed);
       setUpdateStatus({ type: 'pending', message: 'Update transaction submitted. Waiting for Sepolia block confirmation...', txHash: tx.hash });
       await tx.wait();
-      setUpdateStatus({ type: 'success', message: 'Identity commitment updated on Ethereum Sepolia. Original registration timestamp is preserved.', txHash: tx.hash });
+
+      let nextSalt = persistedSalt;
+      if (
+        pendingUpdateSalt &&
+        hashOpaqueIdToCommitment(userIdentityId, pendingUpdateSalt).toLowerCase() === trimmed.toLowerCase()
+      ) {
+        const saved = await walletService.saveCommitmentSalt(pendingUpdateSalt);
+        nextSalt = saved.salt;
+        setPersistedSalt(nextSalt);
+        setPendingUpdateSalt(null);
+      }
+
+      setUpdateStatus({ type: 'success', message: 'Randomized identity commitment updated on Ethereum Sepolia. Your DID and original registration timestamp are preserved.', txHash: tx.hash });
       if (wallet?.address) {
         const details = await inspectAddressIdentity(wallet.address);
         setLookupResult(details);
         setLookupAddress(wallet.address);
       }
-      await runVerificationEngine();
+      await onWalletLinked?.();
+      await runVerificationEngine(nextSalt);
     } catch (err) {
       setUpdateStatus({ type: 'error', message: parseBlockchainError(err) });
     }
@@ -554,8 +630,8 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
           <form className="card chain-panel" onSubmit={handleRegister}>
             <h3>Register Identity Commitment</h3>
             <p className="muted chain-panel__desc">
-              Submit a non-zero <code>bytes32</code> commitment for your wallet (once per address).
-              Requires SepoliaETH.
+              Generate a randomized <code>bytes32</code> commitment from your AegisChain DID and a
+              secure 32-byte salt, or enter one manually (once per address). Requires SepoliaETH.
             </p>
             <TextField
               id="chain-commitment"
@@ -636,9 +712,10 @@ export default function BlockchainRegistry({ userIdentityId, linkedWalletAddress
             <form className="card chain-panel chain-panel--full" onSubmit={handleUpdate}>
               <h3>Update Identity Commitment</h3>
               <p className="muted chain-panel__desc">
-                Replace your current on-chain commitment with a new <code>bytes32</code> value. Your
-                original registration timestamp is preserved. Only your connected wallet can call
-                this. Requires SepoliaETH.
+                Generating a new commitment creates a fresh randomized <code>bytes32</code> commitment
+                for your <strong>same AegisChain DID</strong> using a new 32-byte salt. Your original
+                registration timestamp is preserved. Only your linked wallet can rotate this commitment.
+                Requires SepoliaETH.
               </p>
               {lookupResult && (
                 <div className="chain-result chain-result--compact">

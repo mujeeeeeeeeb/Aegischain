@@ -451,3 +451,11 @@ The client-side Verification Engine bridges off-chain identity with on-chain com
 - **Gas fees required**: `registerIdentity` and `updateIdentity` are on-chain write transactions that require SepoliaETH. `verifyIdentity` and `getIdentity` are read-only and free.
 - **v1 contract unchanged**: The original deployed contract (`0x6691D13BE3B81a8BF4550e2eeADE11ED620C0D68`) is immutable and unmodified. Any wallets that interacted with v1 are unaffected.
 - **Sepolia only**: The app enforces Chain ID `11155111` and prompts the user to switch networks if MetaMask is on any other chain.
+
+---
+
+## 23. Production Database Requirements
+
+- **Replica Set Required in Production**: Production deployments (`NODE_ENV=production`) must connect over TLS (`tls: true` is enforced automatically) to **MongoDB Atlas** or another **MongoDB Replica Set** (never an in-memory fallback).
+- **Standalone MongoDB for Local Development/Testing Only**: Single-node standalone `mongod` instances are supported only for local development and automated tests.
+- **Admin Role-Change Transaction Guarantee**: Multi-document ACID transactions used to protect the last remaining administrator (`PATCH /api/admin/users/:id/role`) require a Replica Set or sharded cluster; the non-transactional standalone fallback does not provide equivalent concurrency guarantees.

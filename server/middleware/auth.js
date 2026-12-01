@@ -42,3 +42,26 @@ export const requireAuth = asyncHandler(async (req, res, next) => {
   req.auth = payload;
   next();
 });
+
+/**
+ * Role-based authorization middleware.
+ * Uses the freshly loaded MongoDB user (req.user.role) as the sole authority for roles.
+ * Returns HTTP 401 if unauthenticated, and HTTP 403 if the user lacks the required role.
+ */
+export const requireRole = (...allowedRoles) => (req, res, next) => {
+  if (!req.user) {
+    throw new ApiError(401, 'MISSING_TOKEN', 'Authentication required.');
+  }
+  if (!allowedRoles.includes(req.user.role)) {
+    throw new ApiError(403, 'FORBIDDEN', 'Access denied. You do not have permission to access this resource.');
+  }
+  next();
+};
+
+/**
+ * Prevents browsers and shared proxies from caching sensitive authenticated responses.
+ */
+export function noStoreCache(_req, res, next) {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+}

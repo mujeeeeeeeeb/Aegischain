@@ -90,6 +90,8 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .badge--charcoal { background: var(--charcoal); color: var(--white); }
 .pill { display: inline-block; font: 800 0.8rem var(--font-head); letter-spacing: 0.04em; padding: 0.2rem 0.75rem; border: 2px solid var(--black); border-radius: 999px; background: var(--yellow); color: var(--black); }
 .pill--white { background: var(--white); }
+.pill--charcoal { background: var(--charcoal); color: var(--yellow); }
+.pill--sage { background: var(--sage); color: var(--black); }
 
 /* ===== Alerts ===== */
 .alert { display: flex; gap: 0.75rem; align-items: flex-start; padding: 0.9rem 1rem; border: 2px solid var(--black); border-radius: 12px; box-shadow: var(--shadow-sm); }
@@ -238,3 +240,44 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .chain-result--compact { padding: 0.75rem 1rem; background: var(--muted-bg); border: 2px solid var(--black); border-radius: 10px; display: grid; gap: 0.35rem; }
 .chain-result--compact code { font-size: 0.9rem; word-break: break-all; }
 @media (max-width: 860px) { .chain-grid { grid-template-columns: 1fr; } }
+
+/* ===== RBAC Dashboard & Tables ===== */
+.dash__bar-actions { display: flex; align-items: center; gap: 0.9rem; }
+.dash__alert { margin-bottom: 1.5rem; }
+.dash-tabs { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1.75rem; }
+.rbac-card { display: grid; gap: 1.25rem; }
+.rbac-card__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.rbac-card__head h2 { margin: 0 0 0.35rem; font-size: clamp(1.4rem, 3vw, 2rem); }
+.rbac-card__head p { margin: 0; max-width: 72ch; }
+.rbac-toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.rbac-search { flex: 1 1 280px; max-width: 460px; }
+.rbac-meta { display: flex; gap: 0.5rem; align-items: center; padding-bottom: 0.35rem; }
+.rbac-empty { padding: 2rem 1rem; text-align: center; font: 700 1rem var(--font-body); background: var(--muted-bg); border: 2px solid var(--black); border-radius: 10px; }
+.rbac-table-wrap { width: 100%; overflow-x: auto; border: 2px solid var(--black); border-radius: 10px; background: var(--white); }
+.rbac-table { width: 100%; border-collapse: collapse; min-width: 780px; text-align: left; }
+.rbac-table th { font: 800 0.8rem var(--font-head); letter-spacing: 0.06em; text-transform: uppercase; background: var(--muted-bg); border-bottom: 2px solid var(--black); padding: 0.85rem 1rem; }
+.rbac-table td { padding: 0.9rem 1rem; border-bottom: 1px solid rgba(0, 0, 0, 0.14); vertical-align: middle; font-size: 0.95rem; }
+.rbac-table tbody tr:last-child td { border-bottom: 0; }
+.rbac-user-name { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.rbac-sub { font-size: 0.85rem; }
+.rbac-mono { font-size: 0.85rem; }
+.rbac-role-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.rbac-confirm-bar { display: flex; align-items: center; gap: 0.4rem; }
+.rbac-select { font: 700 0.88rem var(--font-head); padding: 0.45rem 0.65rem; border: 2px solid var(--black); border-radius: 8px; background: var(--white); color: var(--black); cursor: pointer; }
+.rbac-verify-cell { display: grid; gap: 0.35rem; justify-items: start; }
+.rbac-pagination { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding-top: 0.25rem; }
+.rbac-page-info { font: 800 0.9rem var(--font-head); }
+
+/* ===== Encrypted Document Vault ===== */
+.vault-upload { display: grid; gap: 0.9rem; padding: 1.15rem; background: var(--muted-bg); border: 2px solid var(--black); border-radius: 10px; }
+.vault-upload__fields { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-end; }
+.vault-field { display: grid; gap: 0.4rem; }
+.vault-field--file { flex: 1 1 260px; }
+.vault-file-input { font: 600 0.9rem var(--font-body); padding: 0.4rem; border: 2px solid var(--black); border-radius: 8px; background: var(--white); width: 100%; }
+.vault-upload__submit { display: flex; align-items: flex-end; }
+.vault-progress { width: 100%; height: 10px; border: 2px solid var(--black); border-radius: 999px; background: var(--white); overflow: hidden; }
+.vault-progress__bar { height: 100%; background: var(--yellow); transition: width 0.2s ease; }
+.vault-cid-cell { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+.vault-docs-panel { display: grid; gap: 1rem; padding: 1.15rem; background: var(--muted-bg); border: 2px solid var(--black); border-radius: 10px; }
+.vault-docs-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.vault-docs-panel__head h3 { margin: 0; font-size: 1.1rem; }

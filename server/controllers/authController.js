@@ -42,12 +42,19 @@ export const register = asyncHandler(async (req, res) => {
 
   const identityId = `did:aegischain:${crypto.randomUUID()}`;
   const passwordHash = await bcrypt.hash(body.password, BCRYPT_ROUNDS);
-  const user = await User.create({ identityId, name: body.name.trim(), email, passwordHash });
+  // Public registration strictly assigns 'user' role; ignore any client-supplied role.
+  const user = await User.create({
+    identityId,
+    name: body.name.trim(),
+    email,
+    passwordHash,
+    role: 'user',
+  });
 
   // Never return passwordHash.
   res.status(201).json({
     message: 'Registration successful.',
-    user: { identityId: user.identityId, name: user.name, email: user.email },
+    user: { identityId: user.identityId, name: user.name, email: user.email, role: user.role },
   });
 });
 

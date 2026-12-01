@@ -9,10 +9,21 @@ const userSchema = new mongoose.Schema(
     email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254 },
     // select:false keeps the hash out of every query unless explicitly requested.
     passwordHash: { type: String, required: true, select: false },
+    // Role-based access control: admin | verifier | user
+    role: {
+      type: String,
+      enum: ['admin', 'verifier', 'user'],
+      default: 'user',
+      required: true,
+    },
     // Checksummed Ethereum wallet address, linked via signed challenge.
     // Omitted until linked; partial unique index enforces 1:1 wallet-to-account mapping.
     walletAddress: { type: String, trim: true },
     walletLinkedAt: { type: Date, default: null },
+    // Off-chain 32-byte random salt for randomized commitment rotation.
+    // select:false keeps it out of general queries and public directory responses.
+    commitmentSalt: { type: String, select: false, default: null },
+    commitmentRotatedAt: { type: Date, default: null },
   },
   { timestamps: true } // createdAt / updatedAt
 );
@@ -28,8 +39,10 @@ userSchema.methods.toProfile = function toProfile() {
     identityId: this.identityId,
     name: this.name,
     email: this.email,
+    role: this.role,
     walletAddress: this.walletAddress || null,
     walletLinkedAt: this.walletLinkedAt || null,
+    commitmentRotatedAt: this.commitmentRotatedAt || null,
     createdAt: this.createdAt,
     updatedAt: this.updatedAt,
   };

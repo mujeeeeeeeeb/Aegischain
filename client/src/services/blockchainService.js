@@ -158,11 +158,34 @@ async function getSignerContract() {
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 /**
- * Computes a deterministic keccak256 bytes32 from an opaque AegisChain ID string.
+ * Generates a cryptographically secure 32-byte random salt (bytes32 hex).
+ * Never uses Math.random().
+ */
+export function generateRandomSalt() {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Secure cryptographic random generator is unavailable in this browser.');
+  }
+  const bytes = new Uint8Array(32);
+  cryptoObj.getRandomValues(bytes);
+  return ethers.hexlify(bytes);
+}
+
+/**
+ * Computes a keccak256 bytes32 commitment from an opaque AegisChain DID.
+ * When a 32-byte salt is provided, uses unambiguous ABI encoding of (string, bytes32).
+ * When salt is null/omitted, preserves legacy deterministic hashing for backward compatibility.
  * Never pass personal information (name, email, passwords) here.
  */
-export function hashOpaqueIdToCommitment(opaqueId) {
-  return ethers.keccak256(ethers.toUtf8Bytes(opaqueId));
+export function hashOpaqueIdToCommitment(opaqueId, salt = null) {
+  if (!salt) {
+    return ethers.keccak256(ethers.toUtf8Bytes(opaqueId));
+  }
+  if (!ethers.isHexString(salt, 32) || salt.toLowerCase() === ethers.ZeroHash) {
+    throw new Error('Commitment salt must be a non-zero 32-byte hex string.');
+  }
+  const encoded = ethers.AbiCoder.defaultAbiCoder().encode(['string', 'bytes32'], [opaqueId, salt]);
+  return ethers.keccak256(encoded);
 }
 
 export function isValidBytes32(value) {
@@ -180,6 +203,39 @@ export async function fetchContractOwner() {
   const contract = getReadOnlyContract(provider);
   const owner = await contract.owner();
   return ethers.getAddress(owner);
+}
+
+const NOT_REGISTERED_SELECTOR = '0xaba47339';
+
+function isNotRegisteredError(err, isVerified) {
+  if (!err) return false;
+  if (parseBlockchainError(err) === CONTRACT_ERROR_MESSAGES.NotRegistered) {
+    return true;
+  }
+
+  const revertData = err?.data || err?.info?.error?.data || err?.error?.data;
+  if (
+    typeof revertData === 'string' &&
+    revertData.toLowerCase().startsWith(NOT_REGISTERED_SELECTOR)
+  ) {
+    return true;
+  }
+
+  // Some RPC providers strip custom-error revert data on eth_call (returning data: "0x").
+  // getIdentity() only reverts on unregistered addresses (verifyIdentity() === false),
+  // whereas upstream network/RPC failures in BrowserProvider produce data: null ("missing revert data").
+  const msg = String(err?.shortMessage || err?.message || '').toLowerCase();
+  if (
+    isVerified === false &&
+    err?.code === 'CALL_EXCEPTION' &&
+    revertData === '0x' &&
+    (!err?.errorName || err.errorName === 'NotRegistered') &&
+    /execution reverted/.test(msg)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -207,8 +263,7 @@ export async function inspectAddressIdentity(account) {
       revoked: Boolean(revoked),
     };
   } catch (err) {
-    const message = parseBlockchainError(err);
-    if (message === CONTRACT_ERROR_MESSAGES.NotRegistered) {
+    if (isNotRegisteredError(err, Boolean(isVerified))) {
       return {
         address: normalized,
         registered: false,
@@ -275,7 +330,12 @@ export async function signChallengeMessage(message) {
  * Compares the expected commitment derived from the authenticated user's DID
  * against the on-chain IdentityRegistry V2 record for their linked wallet.
  */
-export async function verifyLinkedIdentityOnChain({ identityId, walletAddress }) {
+export async function verifyLinkedIdentityOnChain({
+  identityId,
+  walletAddress,
+  salt = null,
+  expectedCommitmentOverride = null,
+}) {
   if (!identityId) {
     return {
       status: 'MISSING_DID',
@@ -286,18 +346,19 @@ export async function verifyLinkedIdentityOnChain({ identityId, walletAddress })
     };
   }
 
+  const expectedCommitment = expectedCommitmentOverride || hashOpaqueIdToCommitment(identityId, salt);
+
   if (!walletAddress || !ethers.isAddress(walletAddress)) {
     return {
       status: 'WALLET_NOT_LINKED',
       verified: false,
-      expectedCommitment: hashOpaqueIdToCommitment(identityId),
+      expectedCommitment,
       onChain: null,
       message: 'Link an Ethereum wallet to your AegisChain account to verify your on-chain identity.',
     };
   }
 
   const normalizedWallet = ethers.getAddress(walletAddress);
-  const expectedCommitment = hashOpaqueIdToCommitment(identityId);
   const onChain = await inspectAddressIdentity(normalizedWallet);
 
   if (!onChain.registered) {
@@ -326,21 +387,6 @@ export async function verifyLinkedIdentityOnChain({ identityId, walletAddress })
     normalizedExpected.length === 66 &&
     normalizedActual.length === 66 &&
     normalizedActual === normalizedExpected;
-
-  // Temporary diagnostic logs for debugging COMMITMENT_MISMATCH
-  console.debug('[IdentityVerificationEngine]', {
-    contractAddress: IDENTITY_REGISTRY_ADDRESS,
-    linkedWallet: normalizedWallet,
-    registered: onChain.registered,
-    revoked: onChain.revoked,
-    expectedCommitment,
-    actualCommitment: onChain.commitment,
-    expectedLength: String(expectedCommitment ?? '').length,
-    actualLength: String(onChain.commitment ?? '').length,
-    normalizedExpected,
-    normalizedActual,
-    commitmentMatches,
-  });
 
   if (!commitmentMatches) {
     return {

@@ -1,11 +1,20 @@
 import { Router } from 'express';
-import { createChallenge, verifyChallenge } from '../controllers/walletController.js';
-import { requireAuth } from '../middleware/auth.js';
+import {
+  createChallenge,
+  getCommitmentSalt,
+  saveCommitmentSalt,
+  verifyChallenge,
+} from '../controllers/walletController.js';
+import { noStoreCache, requireAuth } from '../middleware/auth.js';
 import { authLimiter } from '../middleware/rateLimiter.js';
 
 const router = Router();
 
-router.post('/challenge', requireAuth, authLimiter, createChallenge);
-router.post('/verify', requireAuth, authLimiter, verifyChallenge);
+router.use(requireAuth, noStoreCache);
+
+router.post('/challenge', authLimiter, createChallenge);
+router.post('/verify', authLimiter, verifyChallenge);
+router.get('/commitment-salt', authLimiter, getCommitmentSalt);
+router.put('/commitment-salt', authLimiter, saveCommitmentSalt);
 
 export default router;

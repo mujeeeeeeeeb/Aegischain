@@ -183,3 +183,51 @@ export const verifyChallenge = asyncHandler(async (req, res) => {
     user: updatedUser.toProfile(),
   });
 });
+
+/**
+ * Computes the expected bytes32 commitment for a DID and optional 32-byte salt.
+ * Uses unambiguous ABI encoding when salted; preserves legacy deterministic hash when salt is null.
+ */
+export function computeCommitment(identityId, salt = null) {
+  if (!salt) {
+    return ethers.keccak256(ethers.toUtf8Bytes(identityId));
+  }
+  const encoded = ethers.AbiCoder.defaultAbiCoder().encode(['string', 'bytes32'], [identityId, salt]);
+  return ethers.keccak256(encoded);
+}
+
+// GET /api/wallet/commitment-salt - protected: returns ONLY the authenticated caller's own salt
+export const getCommitmentSalt = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select('+commitmentSalt');
+  if (!user) {
+    throw new ApiError(404, 'USER_NOT_FOUND', 'User not found.');
+  }
+  res.json({
+    salt: user.commitmentSalt || null,
+    commitmentRotatedAt: user.commitmentRotatedAt || null,
+  });
+});
+
+// PUT /api/wallet/commitment-salt - protected: persists a new 32-byte salt for the caller's DID
+export const saveCommitmentSalt = asyncHandler(async (req, res) => {
+  const { salt } = req.body || {};
+  if (typeof salt !== 'string' || !ethers.isHexString(salt.trim(), 32) || salt.trim().toLowerCase() === ethers.ZeroHash) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'A valid non-zero 32-byte hex salt (0x...) is required.');
+  }
+
+  const normalizedSalt = salt.trim().toLowerCase();
+  const rotatedAt = new Date();
+
+  const updated = await User.findByIdAndUpdate(
+    req.user._id,
+    { $set: { commitmentSalt: normalizedSalt, commitmentRotatedAt: rotatedAt } },
+    { new: true }
+  ).select('+commitmentSalt');
+
+  res.json({
+    message: 'Commitment salt saved.',
+    salt: updated.commitmentSalt,
+    commitmentRotatedAt: updated.commitmentRotatedAt,
+    user: updated.toProfile(),
+  });
+});
